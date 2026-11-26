@@ -196,8 +196,15 @@ async def test_every_route_but_health_requires_a_session(running):
     # was removed when the queue moved to `/api/jobs/ws`; the new queue history/control
     # endpoints bring the HTTP inventory to 32, `POST /api/jobs/cancel` to 33, and `GET
     # /api/jobs/export` to 34, and `DELETE /api/jobs/pending` to 35.
-    assert len(table) == 35, (
-        f"the route table has {len(table)} entries, not 35: {table}. A new HTTP route is "
+    #
+    # 35 -> 41 is the multi-lane surface, and it is six routes rather than one because a lane
+    # has to be *addressable*: `GET /api/wrapper/lanes` lists them and the five actions
+    # (`login`, `login/2fa`, `restart`, `start`, `stop`) are the un-suffixed set with the lane
+    # in the path. That is deliberate -- the alternative is a `?lane=` parameter, which would
+    # put the lane in a string nobody validates against the configured count, and these five
+    # are exactly the routes whose un-suffixed forms must keep meaning lane 0.
+    assert len(table) == 41, (
+        f"the route table has {len(table)} entries, not 41: {table}. A new HTTP route is "
         f"expected to change this number -- add it to OPEN_WITHOUT_A_SESSION only if it "
         f"genuinely has to be reachable without a session."
     )
@@ -2367,7 +2374,6 @@ async def test_create_app_assembles_the_supervisor_from_the_resolved_settings(
     throughout, so a test that accidentally asserted the defaults would not pass -- the
     settings differ from `Settings`' defaults in all four fields.
     """
-    from hub import app as app_module
 
     marker = tmp_path / "wrapper-bin"
     marker.parent.mkdir(parents=True, exist_ok=True)
@@ -2417,8 +2423,13 @@ async def test_create_app_assembles_the_supervisor_from_the_resolved_settings(
         async def close(self) -> None:
             return None
 
-    original = app_module.WrapperSupervisor
-    app_module.WrapperSupervisor = RecordingSupervisor
+    # Patched where the supervisors are actually constructed: the app builds a `WrapperPool`,
+    # and lane 0 of that pool is the one this test measures. Patching `hub.app`'s name would
+    # intercept nothing now, and the assertion below is what says so.
+    from hub import wrapper_pool as pool_module
+
+    original = pool_module.WrapperSupervisor
+    pool_module.WrapperSupervisor = RecordingSupervisor
     try:
         # `supervisor=None` is the branch under test, exactly as B5 needed `ripper=None`.
         app = create_app(
@@ -2427,12 +2438,18 @@ async def test_create_app_assembles_the_supervisor_from_the_resolved_settings(
             autostart=False,
         )
     finally:
-        app_module.WrapperSupervisor = original
+        pool_module.WrapperSupervisor = original
 
-    assert isinstance(app.state.supervisor, RecordingSupervisor), (
-        "the app did not construct a WrapperSupervisor, so this test is not measuring the "
-        "block that matters"
+    supervisor = app.state.supervisor
+    assert isinstance(supervisor, pool_module.WrapperPool), (
+        "the app did not construct a WrapperPool, so this test is not measuring the block that "
+        "matters"
     )
+    assert isinstance(supervisor.lane(0), RecordingSupervisor), (
+        "the pool's lane 0 is not the supervisor the app was supposed to construct"
+    )
+    # One lane by default, and lane 0 is the only supervisor built. `AMD_WRAPPER_LANES` above
+    # one is covered by its own tests; asserting `1` here is what pins the single-lane default.
     assert len(handed) == 1, f"constructed {len(handed)} supervisors; expected exactly one"
     kwargs = handed[0]
 
@@ -2467,7 +2484,6 @@ async def test_the_wrapper_log_reaches_the_stream_through_the_sink_it_was_given(
     Mutating the block's `log_sink` to `lambda line: None` fails this test, which is the
     whole point: the line reaches the broker, so the queue page shows the wrapper's log.
     """
-    from hub import app as app_module
 
     resolved = load_settings(
         {
@@ -2506,12 +2522,17 @@ async def test_the_wrapper_log_reaches_the_stream_through_the_sink_it_was_given(
         async def close(self) -> None:
             return None
 
-    original = app_module.WrapperSupervisor
-    app_module.WrapperSupervisor = RecordingSupervisor
+    # Patched in `hub.wrapper_pool` rather than in `hub.app`: the app builds a `WrapperPool`,
+    # which is what constructs the supervisors. Patching the app module's name would now
+    # intercept nothing and the assertion below would say so -- which is how this was found.
+    from hub import wrapper_pool as pool_module
+
+    original = pool_module.WrapperSupervisor
+    pool_module.WrapperSupervisor = RecordingSupervisor
     try:
         app = create_app(resolved, ripper=ripper, autostart=False)
     finally:
-        app_module.WrapperSupervisor = original
+        pool_module.WrapperSupervisor = original
 
     assert handed, "no supervisor was constructed, so there is no sink to drive"
     sink = handed[0]["log_sink"]
@@ -5138,3 +5159,396 @@ async def test_the_wrapper_recovery_broadcast_clears_the_banner_exactly_once(
         except asyncio.CancelledError:
             pass
         await agen.aclose()
+
+
+# --------------------------------------------------------------------------- #
+# Lanes: the per-lane surface, over the pool `create_app` actually builds
+# --------------------------------------------------------------------------- #
+def _lane_app(tmp_path: Path, *, lanes: int, ripper: FakeRipper):
+    """`create_app` over a real `WrapperPool` of `lanes` recording fakes.
+
+    The pool is the production wiring and the thing every lane route delegates through, so
+    the double replaces the *lane*, not the pool: `create_app` still builds
+    `WrapperPool(lane_specs(...))`, and every supervisor it constructs is a `FakeSupervisor`
+    that remembers it was the nth. Handing `supervisor=` a hand-written pool double instead
+    would test the API against a re-implementation of the delegation it is supposed to use,
+    which is the kind of test that passes after the delegation is deleted.
+
+    `AMD_WRAPPER_LANES` is what makes two lanes, and `AMD_WRAPPER_BINARY` is pointed inside
+    `tmp_path` on purpose: a lane above 0 generates and persists its device id *under the
+    launcher's rootfs*, so a test that left the default binary in place would write into an
+    image layout that is not there.
+
+    Each lane mints its own challenge id (`chal-1`, `chal-2`) rather than the shared
+    `chal-1` `FakeSupervisor` always returns, because "lane 0's challenge survived lane 1's
+    login" has to be distinguishable from "lane 1's login wrote an identical-looking
+    challenge over it".
+    """
+    from hub import wrapper_pool as pool_module
+    from hub.wrapper_supervisor import LoginChallenge
+
+    resolved = load_settings(
+        {
+            "AMD_PASSWORD": PASSWORD,
+            "AMD_SESSION_SECRET": SECRET,
+            "AMD_LIBRARY_ROOTS": str(tmp_path / "library"),
+            "AMD_DB_PATH": str(tmp_path / "hub.db"),
+            "AMD_WRAPPER_BASE_DIR": str(tmp_path / "wrapper-base"),
+            "AMD_WRAPPER_BINARY": str(tmp_path / "wrapper-lite-rootless"),
+            "AMD_WRAPPER_LANES": str(lanes),
+        }
+    )
+    (tmp_path / "library").mkdir(exist_ok=True)
+
+    built: list[FakeSupervisor] = []
+
+    class Lane(FakeSupervisor):
+        """`FakeSupervisor` in the shape `WrapperPool` constructs: launcher kwargs only."""
+
+        def __init__(self, **kwargs) -> None:
+            super().__init__()
+            self.kwargs = kwargs
+            self.index = len(built)
+            # 0 until a start, exactly like `WrapperSupervisor.bound_port` -- and *not*
+            # `kwargs["port"]`, or the listing's "configured port" and "bound port" would be
+            # the same number and a test asserting distinct ports could not tell them apart.
+            self.bound_port = 0
+            built.append(self)
+
+        async def start(self) -> None:
+            await super().start()
+            self.bound_port = self.kwargs["port"]
+
+        async def login(self, username: str, password: str):
+            await super().login(username, password)
+            self.challenge = LoginChallenge(id=f"chal-{self.index + 1}", expires_at=0.0)
+            return self.challenge
+
+    original = pool_module.WrapperSupervisor
+    pool_module.WrapperSupervisor = Lane
+    try:
+        app = create_app(resolved, supervisor=None, ripper=ripper, autostart=False)
+    finally:
+        pool_module.WrapperSupervisor = original
+    return app, built, resolved
+
+
+@contextlib.asynccontextmanager
+async def _lane_client(app):
+    """A logged-in client on a `_lane_app`, with the lifespan entered and left."""
+    async with app.router.lifespan_context(app):
+        async with await _client(app) as http:
+            response = await http.post("/api/auth/login", json={"password": PASSWORD})
+            assert response.status_code == 200, response.text
+            yield http
+
+
+async def test_one_lane_lists_one_entry_and_the_un_suffixed_routes_still_mean_it(
+    running, authed, settings, supervisor
+):
+    """The regression bar, in the shape the other 140 tests in this module use.
+
+    `AMD_WRAPPER_LANES` unset is one lane, and this fixture injects a *bare* supervisor
+    rather than a pool -- the fallback the lane helpers must keep working, because every
+    other test in this file speaks through it. Two claims follow, and both are the trap:
+    the listing describes that one supervisor (one entry, lane 0, its port), and the
+    un-suffixed login/2FA pair still lands there -- the challenge is keyed under lane 0 and
+    the code reaches that supervisor's own `submitted` record.
+    """
+    from hub.api.wrapper import NOT_RUNNING_DETAIL
+
+    body = (await authed.get("/api/wrapper/lanes")).json()
+    assert body["ripping"] == 0
+    assert len(body["lanes"]) == 1
+    entry = body["lanes"][0]
+    assert (entry["id"], entry["index"]) == ("lane0", 0)
+    # A bare supervisor has no `LaneSpec` to read, so the port it is bound to is the answer.
+    assert entry["port"] == supervisor.bound_port
+    assert entry["running"] is False
+    assert entry["ready"] is False
+    # The status contract's vocabulary, not the raw readiness kind: `down` is reported as
+    # `unavailable`, because that is the key the page's banner already branches on.
+    assert entry["problem"] == "unavailable"
+    assert entry["detail"] == NOT_RUNNING_DETAIL
+    assert entry["regions"] == []
+
+    login = await authed.post(
+        "/api/wrapper/login", json={"username": "me@x.example", "password": "p"}
+    )
+    assert login.status_code == 200
+    assert supervisor.credentials == ("me@x.example", "p")
+    assert set(running.state.pending_2fa) == {0}
+
+    response = await _post_2fa(authed, "123456")
+    assert response.status_code == 200
+    assert supervisor.submitted == [("chal-1", "123456")]
+    assert running.state.pending_2fa == {}
+
+
+async def test_two_lanes_are_two_entries_and_two_logins_stay_outstanding(tmp_path, ripper):
+    """The trap the dict exists for: a second lane's login used to have nowhere to go.
+
+    `pending_2fa` was one `LoginChallenge | None`, so lane 1's login overwrote lane 0's entry
+    -- and the API then reported a challenge id no child would ever answer, while lane 0's
+    child sat waiting for a code nobody could submit. "Both survive" cannot be shown by
+    reading the dict alone (a single slot still holds one), so each challenge is *answered*
+    and each child's own `submitted` record is read: with one slot the second answer is the
+    "no 2FA code waiting" 400, and the first lane's code is what the second submission
+    reaches.
+    """
+    app, lane, resolved = _lane_app(tmp_path, lanes=2, ripper=ripper)
+    async with _lane_client(app) as http:
+        body = (await http.get("/api/wrapper/lanes")).json()
+        assert body["ripping"] == 0
+        assert [entry["id"] for entry in body["lanes"]] == ["lane0", "lane1"]
+        assert [entry["index"] for entry in body["lanes"]] == [0, 1]
+        # The *configured* ports: `bound_port` is 0 until a start, so a listing that reported
+        # it could not answer "which port will lane 1 use". Distinct, in lane order, and none
+        # of them the router's -- with lanes, the client's baked URL names the router on
+        # `wrapper_port`, so a lane there either loses the bind or, worse, is *adopted* as
+        # "the wrapper already on this port" and is the router pretending to be a device.
+        ports = [entry["port"] for entry in body["lanes"]]
+        assert len(set(ports)) == 2, f"the lanes cannot be told apart by port: {ports}"
+        assert resolved.wrapper_port not in ports, (
+            f"a lane took the router's port {resolved.wrapper_port}: {ports}"
+        )
+        assert ports == sorted(ports), f"the ports should follow the lane order: {ports}"
+        # Neither is up, and the entry says so in the aggregate's words.
+        assert [entry["problem"] for entry in body["lanes"]] == ["unavailable", "unavailable"]
+        assert [entry["ready"] for entry in body["lanes"]] == [False, False]
+        assert all("no wrapper is running" in entry["detail"] for entry in body["lanes"])
+
+        # The un-suffixed login is still lane 0, and it must not reach lane 1.
+        first = await http.post(
+            "/api/wrapper/login", json={"username": "a@x.example", "password": "p"}
+        )
+        assert first.status_code == 200
+        assert lane[0].credentials == ("a@x.example", "p")
+        assert lane[1].credentials is None
+        outstanding = dict(app.state.pending_2fa)
+        assert set(outstanding) == {0}
+
+        # Lane 1's login, while lane 0 is still waiting for its code.
+        second = await http.post(
+            "/api/wrapper/lanes/1/login", json={"username": "b@x.example", "password": "q"}
+        )
+        assert second.status_code == 200
+        assert second.json()["challenge_id"] == "chal-2"
+        assert set(app.state.pending_2fa) == {0, 1}
+        assert app.state.pending_2fa[0] is outstanding[0], (
+            "lane 1's login overwrote lane 0's outstanding challenge"
+        )
+        assert app.state.pending_2fa[1].id == "chal-2"
+
+        # Answer lane 1. Its child gets the code; lane 0's challenge is untouched.
+        answered = await http.post(
+            "/api/wrapper/lanes/1/login/2fa", json={"code": "111111"}
+        )
+        assert answered.status_code == 200, answered.text
+        assert lane[0].submitted == []
+        assert lane[1].submitted == [("chal-2", "111111")]
+        assert set(app.state.pending_2fa) == {0}
+        # And only lane 1 was restarted to pick its new token up. Restarting the sibling
+        # would interrupt a download on a lane whose account never changed.
+        assert lane[0].log == ["login"], f"lane 0 was touched: {lane[0].log}"
+        assert lane[1].log == ["login", "submit_2fa", "stop", "start"]
+
+        # Lane 0's is now the only one left, so the un-suffixed route can finish it -- the
+        # same request a one-lane deployment has always sent.
+        done = await http.post("/api/wrapper/login/2fa", json={"code": "222222"})
+        assert done.status_code == 200, done.text
+        assert lane[0].submitted == [("chal-1", "222222")]
+        assert app.state.pending_2fa == {}
+
+
+async def test_a_single_lane_keeps_the_port_the_client_already_names(tmp_path, ripper):
+    """`N=1` is identical, not merely equivalent: there is no router to make room for.
+
+    With lanes, the client's baked `[instance] url` names the router, so every lane moves up.
+    With one lane there is no router, and moving the lane would point the image's
+    `config.toml` at a port nothing listens on -- a deployment that boots, reports healthy
+    from the hub's side, and whose every download fails to connect. So the offset is
+    conditional, and this is the assertion that keeps it conditional.
+    """
+    app, lane, resolved = _lane_app(tmp_path, lanes=1, ripper=ripper)
+    async with _lane_client(app) as http:
+        body = (await http.get("/api/wrapper/lanes")).json()
+        assert body["ripping"] == 0
+        assert [entry["port"] for entry in body["lanes"]] == [resolved.wrapper_port]
+        assert len(body["lanes"]) == 1, "one lane must not be listed as two"
+
+
+@pytest.mark.parametrize("action", ["login", "login/2fa", "restart", "start", "stop"])
+@pytest.mark.parametrize("index", [-1, 2, 7])
+async def test_an_unknown_lane_is_a_404_and_never_answers_with_another_lane(
+    tmp_path, ripper, action, index
+):
+    """A stale index is a caller's mistake, and the answer must not be a 500 -- or lane 0.
+
+    `_lanes(state)[index]` would be an `IndexError` that the error handler renders as a 500,
+    which says "the hub is broken" about a hub that is fine. It must also not fall back to
+    the first lane: a request that names lane 2 asking for a restart of *some* lane would
+    interrupt a download on a device the caller did not name. The second assertion is the
+    one that catches the fallback -- no lane's log has a line in it afterwards.
+    """
+    app, lane, _ = _lane_app(tmp_path, lanes=2, ripper=ripper)
+    async with _lane_client(app) as http:
+        response = await http.post(f"/api/wrapper/lanes/{index}/{action}", json={})
+        assert response.status_code == 404, response.text
+        detail = response.json()["detail"]
+        assert f"no lane {index}" in detail
+        assert "2 lane(s)" in detail, "the 404 has to say what the configured count is"
+        assert [entry.log for entry in lane] == [[], []], "an unknown index reached a lane"
+
+
+async def test_the_un_suffixed_2fa_refuses_to_pick_a_lane_when_two_are_waiting(
+    tmp_path, ripper
+):
+    """The ambiguity that only exists with more than one lane, and it must not be guessed.
+
+    Two logins can be outstanding at once now, so the un-suffixed `login/2fa` has one code
+    and two children waiting for one. Picking either finishes an account the caller did not
+    name and leaves the other child timing out behind a form that says it is waiting. The
+    *sharper* half of the test is the state assertion: a refusal that consumed a challenge
+    while returning 409 would leave the lane unanswerable, so the refusal must leave both
+    entries exactly as they were.
+    """
+    app, lane, _ = _lane_app(tmp_path, lanes=2, ripper=ripper)
+    async with _lane_client(app) as http:
+        for index, user in ((0, "a@x.example"), (1, "b@x.example")):
+            started = await http.post(
+                f"/api/wrapper/lanes/{index}/login",
+                json={"username": user, "password": "p"},
+            )
+            assert started.status_code == 200
+        waiting = dict(app.state.pending_2fa)
+
+        response = await http.post("/api/wrapper/login/2fa", json={"code": "123456"})
+        assert response.status_code == 409, response.text
+        body = response.json()
+        assert body["problem"] == "ambiguous-lane"
+        assert body["lanes"] == [0, 1]
+        assert "lanes/" in body["detail"], (
+            "the refusal has to name the route that can actually finish it"
+        )
+        assert lane[0].submitted == [] and lane[1].submitted == [], (
+            "the refusal answered with one lane's child anyway"
+        )
+        assert app.state.pending_2fa == waiting, "the refusal consumed a challenge"
+
+        # And naming the lane is what the refusal pointed at, so it has to work.
+        answered = await http.post("/api/wrapper/lanes/0/login/2fa", json={"code": "123456"})
+        assert answered.status_code == 200, answered.text
+        assert lane[0].submitted == [("chal-1", "123456")]
+        assert set(app.state.pending_2fa) == {1}
+
+
+async def test_a_lane_action_touches_only_its_lane_and_answers_with_its_own_state(
+    tmp_path, ripper
+):
+    """A pool's whole point: lane 0's restart must not interrupt lane 1's download.
+
+    The un-suffixed `start`/`stop`/`restart` are the pool's -- every lane at once -- and that
+    is right for the dashboard's single button. The per-lane routes exist for the case that
+    makes a pool worth having: one lane broken, the other serving. Asserted on the sibling's
+    own log, which is the only evidence that it was not touched, and on the aggregate
+    `/api/status`, which must follow *any lane up* rather than lane 0.
+    """
+    app, lane, _ = _lane_app(tmp_path, lanes=2, ripper=ripper)
+    async with _lane_client(app) as http:
+        started = await http.post("/api/wrapper/lanes/0/start")
+        assert started.status_code == 200, started.text
+        assert started.json()["running"] is True
+        assert started.json()["id"] == "lane0"
+        assert started.json()["ready"] is True
+        assert lane[1].log == [], "starting lane 0 started lane 1 as well"
+
+        listing = (await http.get("/api/wrapper/lanes")).json()["lanes"]
+        assert [entry["running"] for entry in listing] == [True, False]
+
+        restarted = await http.post("/api/wrapper/lanes/0/restart")
+        assert restarted.status_code == 200, restarted.text
+        assert lane[0].log == ["start", "stop", "start"]
+        assert lane[1].log == []
+        assert (await http.get("/api/status")).json()["wrapper"]["running"] is True
+
+        stopped = await http.post("/api/wrapper/lanes/0/stop")
+        assert stopped.status_code == 200, stopped.text
+        assert stopped.json()["running"] is False
+        assert stopped.json()["problem"] == "unavailable"
+        assert lane[1].log == [], "a lane action reached its sibling"
+        # Nothing is up now, so the aggregate follows -- and it is still one object.
+        assert (await http.get("/api/status")).json()["wrapper"]["running"] is False
+
+
+async def test_the_aggregate_status_is_one_wrapper_object_however_many_lanes(
+    tmp_path, ripper
+):
+    """The regression guard for the payload `/api/status` already had.
+
+    Every existing client reads `wrapper.running`/`wrapper.problem`/`wrapper.regions`, and
+    the readiness gate reads `regions` to decide whether *anything* can be downloaded. With
+    two lanes the shape must not grow a `lanes` key and must not become a list: the union is
+    `WrapperPool.status()`'s job, and this is the assertion that the pool's answer is the one
+    that reaches the payload. Two lanes reporting different storefronts is the case that
+    tells a union from "lane 0's answer" -- with both `["jp"]` they are indistinguishable.
+    """
+    app, lane, _ = _lane_app(tmp_path, lanes=2, ripper=ripper)
+    async with _lane_client(app) as http:
+        await http.post("/api/wrapper/lanes/0/start")
+        await http.post("/api/wrapper/lanes/1/start")
+        lane[1].regions = ["us"]
+
+        body = (await http.get("/api/status")).json()
+        assert set(body["wrapper"]) == {
+            "running",
+            "adopted",
+            "pid",
+            "port",
+            "regions",
+            "ready",
+            "problem",
+            "detail",
+        }
+        assert "lanes" not in body and "lanes" not in body["wrapper"]
+        assert body["wrapper"]["running"] is True
+        assert body["wrapper"]["regions"] == ["jp", "us"], (
+            "regions is the pool's union; lane 0's own answer would be ['jp']"
+        )
+        assert body["wrapper"]["problem"] is None
+        assert body["wrapper"]["ready"] is True
+
+
+async def test_a_lane_login_never_echoes_the_credentials(tmp_path, ripper):
+    """The rule the un-suffixed route has always had, asked of the new surface.
+
+    `test_the_apple_password_is_never_echoed_back` pins the un-suffixed login; a per-lane
+    route that put the password in an error message would pass that test and leak anyway. The
+    failure path is the one worth asserting, because it is where a message is most likely to
+    be built out of what the caller sent -- and it is the path that only exists with the lane
+    in it.
+    """
+    from hub.wrapper_supervisor import SupervisorError
+
+    app, lane, _ = _lane_app(tmp_path, lanes=2, ripper=ripper)
+    async with _lane_client(app) as http:
+        response = await http.post(
+            "/api/wrapper/lanes/1/login",
+            json={"username": "me@x.example", "password": "s3cret-lane-pw"},
+        )
+        assert response.status_code == 200, response.text
+        assert "s3cret-lane-pw" not in response.text
+
+        # A login the account did not take: the restart happens, `regions` stays empty, and
+        # the answer carries both the hub's "no account" sentence and the supervisor's own
+        # error -- neither of which may have been assembled from the credentials.
+        lane[1].regions = []
+        lane[1].login_error = SupervisorError("login failed: bad password")
+        failed = await http.post(
+            "/api/wrapper/lanes/1/login",
+            json={"username": "me@x.example", "password": "s3cret-lane-pw"},
+        )
+        assert failed.status_code == 502, failed.text
+        assert "s3cret-lane-pw" not in failed.text
+        assert failed.json()["problem"] == "no-account"
+        assert "login failed: bad password" in failed.json()["login_error"]

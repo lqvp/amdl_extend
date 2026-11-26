@@ -547,12 +547,37 @@ async def _queue_page(request: Request):
     write to mounted.
     """
     from hub.api.jobs import job_to_dict
-    from hub.api.wrapper import wrapper_state
+    from hub.api.wrapper import (
+        _lane_entry,
+        _lane_readiness,
+        _lanes,
+        _ripping_index,
+        wrapper_state,
+    )
 
     if not await page_session(request):
         return _redirect_to_login()
     state = request.app.state
     wrapper = await wrapper_state(state)
+    # **The lane list, and only when there is more than one lane.** With one lane this page
+    # is the page it has always been: the card below describes the whole wrapper, and a
+    # list of one would say the same thing twice. The entries come from
+    # `hub.api.wrapper`'s own `_lane_entry`, which is what `/api/wrapper/lanes` returns, so
+    # the page cannot grow a second vocabulary for `ready` / `problem` / `detail` -- and the
+    # probe is skipped entirely for the single-lane case, which is what keeps the default
+    # deployment from paying for a feature it does not use. The private import is the same
+    # direction `hub.api.wrapper` already takes with `_library_summary`: they are siblings,
+    # and one of them has to own the sentence.
+    configured = _lanes(state)
+    if len(configured) > 1:
+        verdicts = await _lane_readiness(state)
+        wrapper_lanes = [
+            _lane_entry(state, index, lane, verdict)
+            for index, (lane, verdict) in enumerate(zip(configured, verdicts, strict=True))
+        ]
+        ripping_lane = _ripping_index(state)
+    else:
+        wrapper_lanes, ripping_lane = [], 0
     library = await _library_summary(state)
     queue_window = state.jobs.queue_window()
     queue_counts = state.jobs.counts()
@@ -563,6 +588,8 @@ async def _queue_page(request: Request):
             request,
             settings=state.settings,
             wrapper=wrapper,
+            wrapper_lanes=wrapper_lanes,
+            ripping_lane=ripping_lane,
             library=library,
             jobs=[job_to_dict(job) for job in queue_window["jobs"]],
             queue_counts=queue_counts,

@@ -55,6 +55,12 @@ DECLARED = frozenset(
         "stopping",
         "supervisor",
         "templates",
+        # The lane router, present only when `AMD_WRAPPER_LANES` is above one. Declared here
+        # for the same reason as everything else: they are `HubState` fields, and the roster is
+        # where an addition to the hub's internal surface becomes visible rather than implicit.
+        "wrapper_router",
+        "wrapper_router_client",
+        "wrapper_router_task",
     }
 )
 
@@ -143,7 +149,7 @@ def test_runtime_fields_start_at_their_declared_empty(app) -> None:
     assert app.state.cached_problem is None
     assert app.state.queue_paused is False
     assert app.state.startup_error is None
-    assert app.state.pending_2fa is None
+    assert app.state.pending_2fa == {}
     assert app.state.degraded_roots == ()
     assert app.state.ripping_adam_ids == {}
     assert app.state.session_generation == 0
