@@ -188,6 +188,33 @@ cd hub && uv run pytest -v                   # ~775 tests; `--collect-only -q` c
 - **Apple credentials are a deliberate exposure.** They reach the wrapper on a
   login child's argv. Never write them to the image, compose, or any `ENV`.
 
+### Wrapper lanes
+
+`AMD_WRAPPER_LANES` (default 1) runs that many `wrapper-lite-rootless` processes; each is a
+separate Apple device, which is the only parallelism Apple allows. `hub/hub/wrapper_pool.py`
+holds the why-and-how at length; the invariants are:
+
+- **A lane is not a device without `--device-info`.** `lite` derives the Android ID that
+  identifies the device from a hash of the **account username**, and caches it in
+  `<base-dir>/ANDROID_ID`. Two lanes with different base dirs and ports on one account are
+  therefore the *same device* unless the ninth field of the device string is overridden. Lane 0
+  is deliberately left alone so an existing deployment keeps its registered identity; lanes
+  above it get an ID generated once and persisted in `<base-dir>/hub-device-id` (a fresh ID per
+  restart would spend a device slot per restart).
+- **The override goes to the login child too**, not only the serving child. Without it the
+  login child writes the account-hash ID over `ANDROID_ID` and the lane silently reverts to the
+  shared identity.
+- **Ports are exclusive and the client's port belongs to the router.** With lanes, the client's
+  baked `[instance] url` (12340) names a router (`hub/hub/wrapper_router.py`); lanes listen on
+  `12340+i`. Two `lite`s on one port do **not** fail — they `SO_REUSEPORT`-share it and answer
+  each other's requests.
+- **One lane per track, not one lane per request.** `/m3u8`, `/key` and `/lyrics` for a track
+  must come from the same device; the router keeps a per-`adamId` affinity and moves a track
+  only when its lane stops answering.
+- **The router's `/status` is lite-shaped on purpose**: `regions` only. `clientCount`/`ready`
+  are what make the client think it is talking to `wrapper-manager` and start its own HTTP
+  login — login is the hub's job.
+
 ### Library roots
 
 **There is one, and which host directory backs it is the operator's.**

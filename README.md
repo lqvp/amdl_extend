@@ -122,6 +122,7 @@ All of it is in `.env`; see `.env.example` for the annotated list. The ones wort
 | `AMD_DEDUP_ARTIST_SCOPE` | `loose` | `strict` also requires the artist to match before an album counts as already-downloaded. Any other value is refused at startup rather than quietly becoming `loose`. |
 | `AMD_NOTIFY_WEBHOOK_URL` | empty | POSTed once when the queue drains. Unset means silent. |
 | `AMD_VENDOR_LANGUAGE` | `ja` | Region metadata language, written into the client's `config.toml` at build time — changing it needs a rebuild. |
+| `AMD_WRAPPER_LANES` | `1` | How many wrapper processes to run, i.e. how many of the account's devices to download through at once. See [Using more than one device](#using-more-than-one-device). |
 
 Every name in that table reaches the container, which is not a coincidence: a variable that
 `load_settings` reads but compose never passes on is a setting that looks configured and does
@@ -161,6 +162,36 @@ means the hub waits out its full 60-second startup budget and then tells you so 
 That is a login prompt, not a failure. Log in as above and restart the wrapper. The container's
 `start_period` is 120 s for exactly this reason; lowering it makes a correct boot look like a
 crash loop.
+
+## Using more than one device
+
+An Apple ID authorises up to ten devices, and each one can download independently — that is
+the only parallelism Apple offers, so it is the only one that helps here. `AMD_WRAPPER_LANES`
+runs that many wrapper processes and spreads downloads across them.
+
+It is off by default, and raising it is a trade rather than a speed dial:
+
+- **Each lane is a device, and devices are a capped resource.** The account has ten slots in
+  total, shared with your phone and any computer signed in to Apple Music. Two lanes leave
+  eight.
+- **Each lane logs in separately**, so each one needs its own 2FA code from the same account.
+  The queue page grows a login box per lane.
+- **It may buy nothing.** Most of a track's wall clock is the wrapper answering metadata
+  requests before any audio moves, and those calls are per device — but if the limit you are
+  actually hitting is Apple's per-account rate limit, more lanes will not move it. Try `2`,
+  watch whether a long queue drains faster, and only then raise it.
+
+Two things about the implementation are worth knowing when something looks wrong:
+
+- The lane on `AMD_WRAPPER_PORT` (12340) is the first one and it is not a wrapper above one
+  lane — it is a router. It picks **one** lane per track and keeps that track's `/m3u8`,
+  `/key` and `/lyrics` on it, because those calls describe one device's view of the track and
+  splitting them fails in a way that reads as a decryption error. If a single lane dies, its
+  tracks move to a live one.
+- The first lane keeps whatever identity is already registered with Apple. Lanes after it get
+  a device identity generated once and kept in that lane's base directory, so a restart does
+  not spend a fresh slot. Deleting a lane's directory (`docker compose down -v`, or removing
+  `<base-dir>-<n>`) forfeits that slot's identity.
 
 ## Development
 
