@@ -23,6 +23,18 @@ DEFAULT_WRAPPER_HOST = "127.0.0.1"
 DEFAULT_WRAPPER_PORT = 12340
 DEFAULT_WRAPPER_BINARY = Path("/usr/local/bin/wrapper-lite-qemu")
 DEFAULT_WRAPPER_BASE_DIR = Path("/data/wrapper")
+#: How many wrapper lanes to run. One is the historical behaviour and the default, so an
+#: operator who has not asked for lanes gets exactly what they had.
+#:
+#: More than one lane is the only way to use more than one of the account's simultaneous
+#: devices, and it costs a device slot per lane: Apple authorises up to ten devices on an
+#: Apple ID, and every lane presents itself as one. See `hub/wrapper_pool.py` for why a lane
+#: needs its own `--device-info` and what happens if it does not get one.
+DEFAULT_WRAPPER_LANES = 1
+#: Apple's own ceiling. Not a number this project invented, and the reason `AMD_WRAPPER_LANES`
+#: is refused above it rather than clamped: silently running fewer lanes than asked for is a
+#: throughput claim the operator would not be able to check.
+MAX_WRAPPER_LANES = 10
 # Only job state is persisted, so the hub needs exactly one database file, and it
 # lives on the hub-data volume.
 DEFAULT_DB_PATH = Path("/data/hub.db")
@@ -63,6 +75,13 @@ class Settings(BaseModel):
     wrapper_base_dir: Path
     wrapper_host: str
     wrapper_port: int
+    #: How many wrapper lanes to supervise. `1` keeps the single-wrapper deployment exactly as
+    #: it was, down to the port and the base directory. Above that the client's port becomes a
+    #: router (`hub/wrapper_router.py`) and every lane moves above it -- lane i listens on
+    #: `wrapper_port + 1 + i` and keeps its state in `<base_dir>-<i>`. Lane 0 moves too, because
+    #: a lane on the router's port would either lose the bind or, under `SO_REUSEPORT`, share
+    #: it and answer the wrong device's requests.
+    wrapper_lanes: int = DEFAULT_WRAPPER_LANES
     #: How many tracks to rip at once. Upstream's `DownloadManager` has been built for
     #: concurrency all along -- `asyncio.Semaphore(it(Config).download.maxRunningTasks)`,
     #: 128 by default, which the TUI drives with `safely_create_task` -- and only the hub
@@ -146,6 +165,43 @@ def _scope(env: Mapping[str, str]) -> ArtistScope:
     raise RuntimeError(
         f"AMD_DEDUP_ARTIST_SCOPE must be 'loose' or 'strict', got {value!r}"
     )
+
+
+def _lanes(env: Mapping[str, str]) -> int:
+    """How many wrapper lanes. Refused, never clamped, above Apple's own ceiling.
+
+    A lane is a device from Apple's point of view, and an Apple ID authorises ten of them.
+    Asking for eleven is not a performance request that can be partly served -- it is a
+    number that cannot work -- so it fails here with the reason rather than starting nine
+    and leaving the operator to wonder which ones they got.
+
+    The floor is one, and one is the default, so the single-wrapper deployment is what an
+    operator has unless they ask.
+    """
+    raw = _text(env, "AMD_WRAPPER_LANES", "")
+    if not raw:
+        return DEFAULT_WRAPPER_LANES
+    try:
+        count = int(raw)
+    except ValueError:
+        raise RuntimeError(
+            f"AMD_WRAPPER_LANES must be a whole number, got {raw!r}"
+        ) from None
+    if count < 1:
+        # Zero would supervise nothing and then report "no account is logged in" for ever;
+        # negative would slice purely by accident. Neither is a configuration with a meaning.
+        raise RuntimeError(
+            f"AMD_WRAPPER_LANES must be at least 1, got {count}. One lane is the default and "
+            f"the single-wrapper deployment."
+        )
+    if count > MAX_WRAPPER_LANES:
+        raise RuntimeError(
+            f"AMD_WRAPPER_LANES={count} is above the ceiling of {MAX_WRAPPER_LANES}: each "
+            f"lane presents itself to Apple as a separate device, and an Apple ID authorises "
+            f"ten. Ten lanes would also use all ten slots, locking out a phone or a laptop "
+            f"that shares the account."
+        )
+    return count
 
 
 def _concurrency(env: Mapping[str, str]) -> int:
@@ -242,6 +298,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         ),
         wrapper_host=_text(source, "AMD_WRAPPER_HOST", DEFAULT_WRAPPER_HOST),
         wrapper_port=_port(source, "AMD_WRAPPER_PORT", DEFAULT_WRAPPER_PORT),
+        wrapper_lanes=_lanes(source),
         dedup_artist_scope=_scope(source),
         db_path=Path(_text(source, "AMD_DB_PATH", str(DEFAULT_DB_PATH))),
         session_secret=_session_secret(source),

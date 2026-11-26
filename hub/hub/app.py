@@ -42,6 +42,7 @@ from hub.jobs import JobStore, Progress
 from hub.ripper_host import RipperHost
 from hub.scheduler import Scheduler, run_one, run_pool, scheduler_loop
 from hub.state import HubState
+from hub.wrapper_pool import WrapperPool, lane_specs
 from hub.wrapper_supervisor import SupervisorError, WrapperSupervisor
 
 
@@ -152,8 +153,16 @@ def create_app(
                 # in a tree that deduplication never scans.
                 validate_download_root(state.ripper_config_path, state.settings.library_roots)
 
-                # 1. The wrapper. A failure is recorded, not raised: a fresh install has no Apple
-                #    account, and the login page is how that gets fixed.
+                # 1a. The lane router, before any lane: the client's baked `[instance] url`
+                #     names this port, so a lane taking it would be a lane the client could
+                #     not reach -- or, worse, a `SO_REUSEPORT` share where the client's
+                #     `/status` and its `/key` are answered by different devices. With one lane
+                #     there is no router and the lane has the port, exactly as before.
+                if state.settings.wrapper_lanes > 1:
+                    state.wrapper_router = _start_lane_router(state)
+
+                # 1b. The wrapper. A failure is recorded, not raised: a fresh install has no
+                #     Apple account, and the login page is how that gets fixed.
                 try:
                     await state.supervisor.start()
                 except SupervisorError as exc:
@@ -184,6 +193,11 @@ def create_app(
                     await state.ripper.close()
             with contextlib.suppress(Exception):
                 await state.supervisor.stop()
+            if state.wrapper_router is not None:
+                # After the lanes, so a lane still finishing a request is not answered by a
+                # router that has already closed its client.
+                with contextlib.suppress(Exception):
+                    await _stop_lane_router(state)
             with contextlib.suppress(Exception):
                 state.jobs.close()
 
@@ -258,13 +272,13 @@ def create_app(
         supervisor=(
             supervisor
             if supervisor is not None
-            else WrapperSupervisor(
+            else WrapperPool(
+                lane_specs(resolved),
                 binary=resolved.wrapper_binary,
-                base_dir=resolved.wrapper_base_dir,
                 host=resolved.wrapper_host,
-                port=resolved.wrapper_port,
                 # The supervisor scrubs every line before it reaches the sink (R6), which is
-                # why its output can be shown at all; see `publish_log`.
+                # why its output can be shown at all; see `publish_log`. The pool prefixes the
+                # lane id on top of that, so a restart in a multi-lane deployment names which.
                 log_sink=lambda line: publish_log(state, line),
             )
         ),
@@ -326,3 +340,65 @@ def main() -> None:
 
 if __name__ == "__main__":  # pragma: no cover - the module's entry point
     main()
+
+
+def _start_lane_router(state: HubState):
+    """Serve the lane router on the port the client's `config.toml` already names.
+
+    Uvicorn in a task, in the same loop, because the router's whole job is one `httpx` call per
+    request and a second event loop would buy nothing but a second source of shutdown ordering.
+    The app is built from the pool so `/status` can ask the lanes which are ready rather than
+    guessing from a port list.
+    """
+    import uvicorn
+
+    from hub.wrapper_pool import router_port
+    from hub.wrapper_router import LaneRouter, create_router_app
+
+    specs = state.supervisor.specs
+    router = LaneRouter(
+        [spec.port for spec in specs], host=state.settings.wrapper_host
+    )
+
+    async def ready_ports() -> list[int]:
+        # A lane whose account is logged in, which is the same gate `/status` reports on. A lane
+        # that is up but has no regions would answer `/key` with "no account", so it is not a
+        # routing candidate even though it is healthy.
+        readiness = await state.supervisor.lane_readiness()
+        return [
+            spec.port
+            for spec, verdict in zip(specs, readiness, strict=True)
+            if verdict.kind == "serving"
+        ] or [
+            spec.port
+            for spec, lane in zip(specs, state.supervisor.lanes, strict=True)
+            if lane.running
+        ]
+
+    app = create_router_app(router, ready_ports=ready_ports)
+    config = uvicorn.Config(
+        app,
+        host=state.settings.wrapper_host,
+        port=router_port(state.settings),
+        log_config=None,
+        access_log=False,
+        lifespan="off",
+    )
+    server = uvicorn.Server(config)
+    task = asyncio.create_task(server.serve())
+    state.wrapper_router_task = task
+    state.wrapper_router_client = router
+    return server
+
+
+async def _stop_lane_router(state: HubState) -> None:
+    server = state.wrapper_router
+    if server is not None:
+        server.should_exit = True
+    task = state.wrapper_router_task
+    if task is not None:
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await asyncio.wait_for(task, timeout=10)
+    client = state.wrapper_router_client
+    if client is not None:
+        await client.close()

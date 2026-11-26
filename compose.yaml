@@ -215,6 +215,26 @@ services:
       # sends anything.
       AMD_NOTIFY_WEBHOOK_URL: ${AMD_NOTIFY_WEBHOOK_URL:-}
 
+      # How many wrapper lanes to run. One by default, which is the deployment this repository
+      # has always shipped: one wrapper process, one Apple device, one account session. Above
+      # one, each lane is a *separate device* as far as Apple is concerned, and therefore
+      # consumes one of the ten slots an Apple ID authorises -- so this is an explicit choice
+      # with a cost, not a performance dial to nudge upward.
+      #
+      # The mechanism is worth one paragraph, because the naive version does not work. Two
+      # `wrapper-lite` processes with different base directories are still *one* device: the
+      # Android ID that identifies it is derived from the account's username, so both compute
+      # the same value. `AMD_WRAPPER_LANES` therefore also gives each lane above the first a
+      # distinct `--device-info`, generated once and kept in that lane's base directory so a
+      # restart does not spend a fresh device slot. Lane 0 gets no override at all, so an
+      # existing deployment keeps the identity it has already registered.
+      #
+      # The client cannot be told any of this: its wrapper URL is baked into the image's
+      # `config.toml` and its HTTP client is a process-wide singleton. So the hub serves the
+      # port the client already names and routes each track to one lane for its lifetime --
+      # `/m3u8`, `/key` and `/lyrics` for a track must be one device's answer.
+      AMD_WRAPPER_LANES: ${AMD_WRAPPER_LANES:-1}
+
       # Everything else is an ENV in the Dockerfile, deliberately, so that the values the
       # image and the vendor config have to agree on (AMD_WRAPPER_BINARY, AMD_WRAPPER_PORT,
       # AMD_WRAPPER_HOST, AMD_WRAPPER_BASE_DIR, AMD_DB_PATH) are asserted in exactly one place

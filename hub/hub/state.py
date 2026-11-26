@@ -34,6 +34,7 @@ from hub.config import Settings
 from hub.events import EventBroker, RecentLog
 from hub.jobs import JobStore
 from hub.ripper_host import RipperHost
+from hub.wrapper_pool import WrapperPool
 from hub.wrapper_supervisor import LoginChallenge, WrapperSupervisor
 
 
@@ -74,9 +75,11 @@ class HubState:
     """The seam. Built behind the injection point so a test's fake keeps its own
     behaviour; the real one carries the progress callback from construction."""
 
-    supervisor: WrapperSupervisor
-    """The launcher's owner. Its `status()` is uncached on purpose -- readiness is a
-    fact to observe, never to hold."""
+    supervisor: WrapperSupervisor | WrapperPool
+    """The launcher's owner -- a `WrapperPool`, which with one lane wraps exactly one
+    `WrapperSupervisor` and presents the same surface (hence the union: a test's double is
+    allowed to be the smaller of the two). Its `status()` is uncached on purpose -- readiness
+    is a fact to observe, never to hold."""
 
     templates: Jinja2Templates
     """One Jinja environment per app; a fresh one per request would re-compile."""
@@ -115,15 +118,36 @@ class HubState:
     """The supervisor's verbatim start failure, kept until a start succeeds; the
     dashboard answers "not running" with it. Written by `hub.app` and `hub.api.wrapper`."""
 
-    pending_2fa: LoginChallenge | None = None
-    """The login child's outstanding challenge; `submit_2fa` names it from here.
-    Written by `hub.api.wrapper` only."""
+    pending_2fa: dict[int, LoginChallenge] = field(default_factory=dict)
+    """The outstanding 2FA challenge **per lane**, keyed by lane index.
+
+    A dict rather than one slot because two lanes can have a login child waiting at once, and
+    a single slot would let the second login silently overwrite the first -- after which the
+    API reports a challenge id nobody can answer, and the first child times out with the user
+    looking at a form that says it is waiting. Keyed by lane because that is the identity the
+    caller has: the un-suffixed route owns lane 0 and refuses (409) rather than guessing when
+    more than one lane has an entry, and the per-lane routes name their lane. Empty is
+    "nothing is waiting", which is the 400 the un-suffixed route already answered. Written by
+    `hub.api.wrapper` only."""
 
     current_job: int | None = None
     """The job the scheduler started last, non-`None` only for the duration of a rip;
     `None` between jobs is what makes a late progress reading harmless. Under a pool it is
     one rip of several, so it only routes a reading that names no track -- the seam's
     readings carry their `adam_id` and go through `ripping_adam_ids` instead."""
+
+    wrapper_router: object | None = None
+    """The lane router's `uvicorn.Server` when `AMD_WRAPPER_LANES` is above one, else `None`.
+
+    `None` is the single-lane deployment, where no router exists and the lane has the port the
+    client names. Kept here rather than in a module global so a second app in one process (the
+    test suite builds many) cannot inherit a server it did not start."""
+
+    wrapper_router_task: asyncio.Task | None = None
+    """The serving task, so shutdown can wait for it rather than only asking it to stop."""
+
+    wrapper_router_client: object | None = None
+    """The router's own `httpx` client, closed last -- after the lanes have stopped."""
 
     cached_problem: str | None = None
     """The last readiness answer, and it is *never read as an answer* -- every claim

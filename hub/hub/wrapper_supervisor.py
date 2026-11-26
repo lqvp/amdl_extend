@@ -378,6 +378,7 @@ class WrapperSupervisor:
         max_restarts: int = 3,
         startup_timeout: float = 60.0,
         adopt_existing: bool = True,
+        device_info: str | None = None,
     ) -> None:
         self._binary = Path(binary)
         self._base_dir = Path(base_dir)
@@ -388,6 +389,11 @@ class WrapperSupervisor:
         self._max_restarts = max_restarts
         self._startup_timeout = startup_timeout
         self._adopt_existing = adopt_existing
+        #: The nine-field device string passed as `--device-info`, or `None` for the
+        #: launcher's own behaviour. `None` is not "the default value written out": it means
+        #: the flag is absent, which is what lets lane 0 keep the identity an existing
+        #: deployment has already registered with Apple. See `hub/wrapper_pool.py`.
+        self._device_info = device_info
 
         self._service: _Child | None = None
         self._login: _Child | None = None
@@ -649,6 +655,13 @@ class WrapperSupervisor:
             "--base-dir",
             str(self._base_dir),
         ]
+        # The same override the serving child gets, and this is the half that is easy to
+        # forget: without it the login child writes the account-hash `ANDROID_ID` over
+        # `<base-dir>/ANDROID_ID`, and the serving child -- which reads that file -- then
+        # presents the shared identity for the rest of its life. The lane would look
+        # separate and be the same device to Apple.
+        if self._device_info:
+            argv += ["--device-info", self._device_info]
         # Emitted without the credentials even though they are in argv: this line goes to
         # the UI, and the scrub is a second line of defence rather than the only one.
         self._emit(
@@ -953,6 +966,11 @@ class WrapperSupervisor:
             "--port",
             str(self._bound_port),
         ]
+        # Passed to the serving child too, so what the launcher reports and what it serves
+        # are one identity. `None` omits the flag entirely rather than passing the default
+        # string: an absent flag is the launcher's own path, which is what lane 0 relies on.
+        if self._device_info:
+            argv += ["--device-info", self._device_info]
         # Logged with the port and nothing else: this line goes to the UI, and a serving
         # child never carries credentials.
         self._emit(f"spawning {argv[0]} on {self._host}:{self._bound_port}")
