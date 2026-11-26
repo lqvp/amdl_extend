@@ -196,17 +196,41 @@ services:
       # claiming work it never started.
       AMD_RIP_CONCURRENCY: ${AMD_RIP_CONCURRENCY:-4}
 
+      # The dedup artist scope: `loose` or `strict`, and `loose` is the spec's default.
+      # Listed here rather than left to the default because a container gets its environment
+      # from *this file* -- `docker compose up` passes what is written here and nothing else
+      # from `.env`, which compose reads only for interpolation -- so an operator who
+      # followed .env.example and set `AMD_DEDUP_ARTIST_SCOPE=strict` used to get `loose`
+      # back with no error anywhere. `load_settings` refuses any third value rather than
+      # degrading, which is why the default is stated instead of passed through empty.
+      # §7.4 is the trade, and `skip_reason` always names the paths that matched so a human
+      # can overrule it either way.
+      AMD_DEDUP_ARTIST_SCOPE: ${AMD_DEDUP_ARTIST_SCOPE:-loose}
+
+      # Where to POST when the queue empties. Empty by default, and an empty URL is the
+      # silence the hub had before this existed: `scheduler._announce_if_idle` returns
+      # without a request, so leaving it unset costs nothing and needs no other switch.
+      # Interpolated for the same reason as the two above -- unlisted means unreachable, and
+      # this setting's whole failure mode is a container that looks configured and never
+      # sends anything.
+      AMD_NOTIFY_WEBHOOK_URL: ${AMD_NOTIFY_WEBHOOK_URL:-}
+
       # Everything else is an ENV in the Dockerfile, deliberately, so that the values the
       # image and the vendor config have to agree on (AMD_WRAPPER_BINARY, AMD_WRAPPER_PORT,
       # AMD_WRAPPER_HOST, AMD_WRAPPER_BASE_DIR, AMD_DB_PATH) are asserted in exactly one place
       # by hub/deploy/build_gate.py rather than restated here where a typo would be a
       # boot-time mismatch instead of a diff.
       #
-      # AMD_DEDUP_ARTIST_SCOPE is not listed because `loose` is the spec's default and
-      # changing it is a judgement about your library, not a deployment setting. Set it to
-      # `strict` in .env if same-named albums by different artists are causing false skips;
-      # §7.4 is the trade, and `skip_reason` always names the paths that matched so a human
-      # can overrule it either way.
+      # The rule that decides which list a setting belongs in: *every* `AMD_*` name
+      # `load_settings` reads has to appear in this `environment:` block or as an `ENV` in
+      # the Dockerfile. `.env.example` alone does not count, because an operator's `.env`
+      # reaches the container only through an interpolation written here -- and a name that
+      # is in neither place is a setting that exists in the code and nowhere in the
+      # deployment. `test_every_setting_load_settings_reads_is_somewhere_in_the_deployment`
+      # holds that rule, and `AMD_DEDUP_ARTIST_SCOPE` and `AMD_NOTIFY_WEBHOOK_URL` were the
+      # two names missing it. The old version of that test could not tell: it accepted a
+      # commented line in `.env.example` as "documented", which is how a webhook that never
+      # fired shipped looking configured.
 
     # SINGLE PROCESS, and it is not configurable from here.
     #

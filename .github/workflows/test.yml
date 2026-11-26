@@ -2,17 +2,21 @@
 #
 # Deliberately its own workflow rather than a job inside build.yml, because the two answer
 # different questions at very different costs: this one asks "is the code correct?" and
-# answers in about 70 seconds, while build.yml asks "does the image exist?" and pays for a
-# 691 MB NDK download to find out. One workflow would put an image build between a
+# answers in about a minute and a half, while build.yml asks "does the image exist?" and pays
+# for a 691 MB NDK download to find out. One workflow would put an image build between a
 # contributor and a red X on a one-line logic bug.
 #
-# Nothing here reads compose.yaml, and that is a requirement rather than an omission.
-# compose.yaml carries `${AMD_LIBRARY_HOST:?...}` on the library bind and
-# `${AMD_PASSWORD:?...}` on the login password, and compose interpolates the *whole* file
-# at load time -- before it looks at what the build block needs -- so a runner with no
-# `.env` cannot even parse it. This workflow needs nothing from the deployment and should
-# not pay for it. build.yml does need the file and therefore defines the two placeholders
-# itself, with a comment saying why they are harmless.
+# This workflow never *interpolates* compose.yaml, and that is a requirement rather than an
+# omission. compose.yaml carries `${AMD_LIBRARY_HOST:?...}` on the library bind and
+# `${AMD_PASSWORD:?...}` on the login password, and `docker compose` interpolates the *whole*
+# file at load time -- before it looks at what the build block needs -- so a runner with no
+# `.env` cannot even parse it that way. But `hub/tests/test_deployment.py` does read the
+# file's text (as YAML, with `yaml.safe_load`, which substitutes nothing), because the
+# deployment's own rule -- every `AMD_*` that `load_settings` reads must reach the container
+# through compose's `environment:` block or a Dockerfile `ENV` -- is a fact about the file
+# that a runner can check for free. So: no `docker compose`, no placeholders, no `.env`.
+# build.yml needs the real interpolation and therefore defines the two placeholders itself,
+# with a comment saying why they are harmless.
 
 name: test
 
@@ -37,10 +41,11 @@ permissions:
 jobs:
   pytest:
     runs-on: ubuntu-latest
-    # A hang has to cost minutes, not the runner's default six hours. The suite is 49.91 s
-    # on a laptop and its slowest single test is 5.08 s, so even a cold uv sync plus a slow
-    # runner leaves an enormous margin under 20 -- and a run that reaches it is not slow,
-    # it is stuck, which is a different diagnosis needing a different response. The first
+    # A hang has to cost minutes, not the runner's default six hours. The suite takes about
+    # 75 s on a laptop with the vendor tree in place and roughly 95 s without it (more tests
+    # fail slowly than pass quickly), its slowest single test is ~10 s, so even a cold uv sync
+    # plus a slow runner leaves an enormous margin under 20 -- and a run that reaches it is not
+    # slow, it is stuck, which is a different diagnosis needing a different response. The first
     # execution of this workflow sat in the pytest step for 15 minutes with no output
     # available (logs only appear on completion), and that is exactly the failure this
     # bounds.
@@ -52,12 +57,12 @@ jobs:
       # The hub has no URL parser of its own: `hub/vendor.py` hands the job to upstream's
       # `AppleMusicURL.parse_url`, reached through `ripper_host._require_vendor_root()`,
       # which raises `RipperHostError` when `<repo>/AppleMusicDecrypt/src` is not there. So
-      # without this tree every test that posts a URL to /api/jobs fails -- 72 of them, plus
-      # one more that needs `config.example.toml` and one expecting a different error, for 74
-      # failures in a suite that is otherwise green. The repository cannot carry the tree:
-      # `.dockerignore` and `.gitignore` both exclude it, so a fresh clone -- which is what a
-      # runner gets -- has none, and this is the difference between the 655 that pass on a
-      # laptop with a checkout and what CI actually sees.
+      # without this tree the suite is 73 failed / 567 passed / 125 skipped (measured), where
+      # most of those failures are every test that posts a URL to /api/jobs, plus the ones
+      # that read `config.example.toml` off the vendor tree. The repository cannot carry the
+      # tree: `.dockerignore` and `.gitignore` both exclude it, so a fresh clone -- which is
+      # what a runner gets -- has none, and this step is the difference between the 765 that
+      # collect on a laptop with a checkout and what CI actually sees.
       #
       # The pins are read out of the Dockerfile rather than restated here, so moving one stays
       # a single edit and CI cannot be left validating a commit other than the one the image

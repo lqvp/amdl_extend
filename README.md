@@ -34,7 +34,7 @@ The first build downloads the NDK (692 MB, one layer, cached afterwards), clones
 and fetches cJSON and Dobby for CMake, so allow a few minutes on a cold cache and expect the
 network to be the slow part. Later builds reuse the layers and do not.
 
-Then open <http://localhost:8080/>. The first boot takes about a minute and a half before the
+Then open <http://localhost:8080/>. The first boot takes a bit over a minute before the
 port answers — see [Why the first boot is slow](#why-the-first-boot-is-slow).
 
 To check the library directory before starting, read the value back out of `.env` rather than
@@ -118,19 +118,33 @@ All of it is in `.env`; see `.env.example` for the annotated list. The ones wort
 | `AMD_LIBRARY_HOST` | — | **Required.** The host directory holding your music. Any directory; no default, because a wrong guess is an empty library that reads as healthy. |
 | `AMD_SESSION_SECRET` | generated per process | Set it (32+ chars) to stay logged in across restarts. |
 | `AMD_RIP_CONCURRENCY` | `4` | How many tracks to rip at once. `1` restores one-at-a-time. |
+| `AMD_HTTP_PORT` | `8080` | The **host** port to publish. The container always listens on 8080. |
+| `AMD_DEDUP_ARTIST_SCOPE` | `loose` | `strict` also requires the artist to match before an album counts as already-downloaded. Any other value is refused at startup rather than quietly becoming `loose`. |
+| `AMD_NOTIFY_WEBHOOK_URL` | empty | POSTed once when the queue drains. Unset means silent. |
+| `AMD_VENDOR_LANGUAGE` | `ja` | Region metadata language, written into the client's `config.toml` at build time — changing it needs a rebuild. |
+
+Every name in that table reaches the container, which is not a coincidence: a variable that
+`load_settings` reads but compose never passes on is a setting that looks configured and does
+nothing, so `test_every_setting_load_settings_reads_is_somewhere_in_the_deployment` requires each
+one to be wired into compose's `environment:` block or an `ENV` in the `Dockerfile`. Being
+mentioned in `.env.example` does not count.
 
 Running the hub outside compose needs both required variables in the environment —
 `AMD_PASSWORD` and `AMD_LIBRARY_ROOTS`; the app does not read `.env`, which compose alone
-consumes.
+consumes. That second name is the container-side root, published as an `ENV` in the image and
+stated again beside the bind in `compose.yaml`, and it is deliberately not interpolated from
+`.env`: a value compose silently preferred over the image's would point the scan at a tree the
+client never writes into.
 
 Everything else — the wrapper binary, its base directory, the database path, the bind address —
 is an `ENV` in the `Dockerfile`, on purpose: those values have to agree with the config file
 inside the image, and the build asserts that they do. Changing one means changing it in one
 place.
 
-Upstream's own ~150 settings are read from `/app/AppleMusicDecrypt/config.toml`, which the image
-builds from upstream's `config.example.toml`. To change one, edit that file in the image and
-rebuild — there is no environment variable for it, because upstream's config loader has none.
+Upstream's own settings — 52 of them, counted from `config.example.toml` at the pinned commit —
+are read from `/app/AppleMusicDecrypt/config.toml`, which the image builds from that example. To
+change one, edit that file in the image and rebuild — there is no environment variable for it,
+because upstream's config loader has none.
 `region.language` is the exception: it is a build ARG, so `AMD_VENDOR_LANGUAGE` in `.env` plus a
 rebuild is enough.
 
@@ -151,7 +165,7 @@ crash loop.
 ## Development
 
 ```bash
-cd hub && uv run pytest -v          # 765 tests
+cd hub && uv run pytest -v          # ~775 tests; `--collect-only -q` counts
 ```
 
 `hub/` is the only code here we own. `AppleMusicDecrypt/` and `wrapper/` are upstream projects

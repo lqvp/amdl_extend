@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import ast
 import fnmatch
+import importlib.metadata
+import importlib.util
 import json
 import re
 import subprocess
@@ -512,7 +514,7 @@ def test_the_vendor_config_is_built_at_the_only_path_the_client_ever_opens():
     """
     assert "config.example.toml config.toml" in _dockerfile(), (
         "the image should build <vendor>/config.toml from upstream's config.example.toml, so "
-        "there is one source of truth for the ~150 settings instead of a forked copy"
+        "there is one source of truth for every upstream setting instead of a forked copy"
     )
     # The file is created *inside* the directory the client was cloned into, rather than being
     # COPYed to a path of its own -- so the test follows the RUN and takes the client path from
@@ -795,6 +797,42 @@ def test_the_deployment_level_amd_names_are_the_ones_this_file_explains():
     assert not stale, f"{sorted(stale)} are excused but nothing sets them any more"
 
 
+def _names_wired_into_the_container() -> set[str]:
+    """The `AMD_*` names that actually reach a running container.
+
+    Exactly two writers, because those are the only two ways a value gets into the process
+    `load_settings` reads: `docker compose up` passes this service's `environment:` block,
+    and the image's own `ENV` lines are the fallback beneath it. Nothing else in the
+    deployment can deliver a variable -- `.env` is consumed by compose for *interpolation*,
+    so a name is only in `.env`-land when this file or the Dockerfile names it.
+
+    `test_no_amd_variable_is_invented` is the mirror: it asserts this same set is made of
+    names the code reads. Both tests take their input from here so the two directions cannot
+    drift into disagreeing about what "the deployment" means.
+    """
+    wired = {
+        name
+        for name in _service(_compose(COMPOSE)).get("environment", {})
+        if name.startswith("AMD_")
+    }
+    wired.update(name for name in _env_pairs() if name.startswith("AMD_"))
+    return wired
+
+
+def _names_env_example_offers() -> set[str]:
+    """Every `AMD_*` `.env.example` puts in front of an operator, commented out or not.
+
+    `^#?\\s*` on purpose: this file commits the default-off ones as comments -- the whole
+    `Optional overrides` block -- because a live line would be an operator's `.env` that
+    looks configured. Being a comment says nothing about whether the variable works, which
+    is why this set is *only* ever compared against things that are wired (see the two
+    tests below); it is never evidence that a setting is reachable.
+    """
+    return set(
+        re.findall(r"^#?\s*(AMD_[A-Z_]+)=", ENV_EXAMPLE.read_text(encoding="utf-8"), re.M)
+    )
+
+
 def test_no_amd_variable_is_invented():
     """Every `AMD_*` the deployment sets is one `load_settings` reads.
 
@@ -802,18 +840,16 @@ def test_no_amd_variable_is_invented():
     validate the environment, it reads the names it wants and ignores the rest, so
     `AMD_WRAPPER_BINRARY` yields a hub that silently runs the default binary and reports
     nothing wrong. This is the test that says "the names are the code's, not ours".
+
+    The candidates are the variables that *reach the container* plus the names `.env.example`
+    offers an operator, and the second half is why a commented line is read here at all: a
+    commented-out `AMD_LIBRARY_HOTS=` is exactly the typo an operator copies into `.env`, so
+    it has to be caught even though it is not live.
     """
     known = _names_load_settings_reads()
     assert known, "failed to read any AMD_* names out of config.py; the reader is broken"
 
-    used: set[str] = set()
-    used.update(k for k in _env_pairs() if k.startswith("AMD_"))
-    for compose_path in (COMPOSE,):
-        compose = _compose(compose_path)
-        for env in _service(compose).get("environment", {}):
-            if env.startswith("AMD_"):
-                used.add(env)
-    used.update(re.findall(r"^#?\s*(AMD_[A-Z_]+)=", ENV_EXAMPLE.read_text(encoding="utf-8"), re.M))
+    used = _names_wired_into_the_container() | _names_env_example_offers()
 
     invented = used - known - _DEPLOYMENT_LEVEL_NAMES
     assert not invented, (
@@ -825,25 +861,53 @@ def test_no_amd_variable_is_invented():
 
 
 def test_every_setting_load_settings_reads_is_somewhere_in_the_deployment():
-    """The other direction, and the one that catches a knob nobody wired up.
+    """Every setting `load_settings` reads is either wired into the container or excused.
 
-    A variable `load_settings` reads but neither the image nor compose nor `.env.example`
-    mentions is a setting an operator cannot discover. `AMD_SESSION_SECRET` was the one that
-    mattered: it is safe to leave unset, but the cost is a logout on every restart, and that
-    is only knowable from a line in a file the operator is expected to read.
+    "Wired" is compose's `environment:` block or a Dockerfile `ENV` -- nothing else can put a
+    variable into the running process. Being *mentioned* in `.env.example` is not enough,
+    and this test used to be fooled by exactly that: it accepted any `^#?\\s*AMD_[A-Z_]+=`
+    line, so `AMD_NOTIFY_WEBHOOK_URL` passed while compose never passed it on, and the
+    queue-idle webhook could not fire in a container no matter what the operator did. A
+    setting named nowhere is merely undiscoverable; a setting named in `.env` and not wired
+    is a feature that reports success and does nothing.
+
+    So the rule for the discovery side: **a `.env.example` line may count as discoverable
+    only for a variable that is also wired in compose or the Dockerfile** -- which is what
+    makes a commented-out line acceptable there, the way `AMD_RIP_CONCURRENCY` is committed
+    as a comment against a live interpolation. `.env.example` on its own is not checked at
+    all, because that would be the old test again.
+
+    Two things this deliberately does not fail on: a setting added to compose and to the
+    image (that is the fix, not the bug), and a rename carried through every reference --
+    `_names_load_settings_reads` parses the name out of `config.py`, so the deployment and
+    the code are compared by name rather than against a list someone has to remember.
     """
-    documented = set(_env_pairs())
-    for compose_path in (COMPOSE,):
-        documented.update(_service(_compose(compose_path)).get("environment", {}))
-    documented.update(
-        re.findall(r"^#?\s*(AMD_[A-Z_]+)=", ENV_EXAMPLE.read_text(encoding="utf-8"), re.M)
-    )
+    wired = _names_wired_into_the_container()
     # The image fallback for AMD_LIBRARY_ROOTS and compose's own setting both count.
-    undocumented = _names_load_settings_reads() - documented
+    undocumented = _names_load_settings_reads() - wired - _DEPLOYMENT_LEVEL_NAMES
     assert not undocumented, (
-        f"{sorted(undocumented)} are read by load_settings and mentioned by neither the "
-        f"Dockerfile, compose, nor .env.example. An operator cannot discover a setting they "
-        f"cannot find."
+        f"{sorted(undocumented)} are read by load_settings and wired into neither the "
+        f"Dockerfile's ENV nor compose's environment. A `.env.example` line is not enough on "
+        f"its own: compose passes `.env` to the container only through an interpolation "
+        f"written in compose.yaml, so these are settings that exist in the code and nowhere "
+        f"in the deployment."
+    )
+
+    # The other half of the rule, stated as a test rather than as a comment: everything
+    # `.env.example` offers has to be *observable* somewhere in the deployment's own text,
+    # which is where an operator sees liveness rather than a comment promising it. Composed
+    # variables (AMD_LIBRARY_HOST, AMD_HTTP_PORT) qualify through their interpolation in
+    # compose.yaml instead of through the environment block.
+    deployment_text = COMPOSE.read_text(encoding="utf-8") + "\n" + _dockerfile()
+    invisible = sorted(
+        name
+        for name in _names_env_example_offers() - wired
+        if not re.search(rf"^[^#\n]*\b{name}\b", deployment_text, re.M)
+    )
+    assert not invisible, (
+        f"{invisible} are offered by .env.example but never read by compose.yaml or the "
+        f"Dockerfile, so setting them has no effect on any container. Wire the variable "
+        f"there first, or stop promising it in .env.example."
     )
 
 
@@ -1889,3 +1953,95 @@ def test_the_library_is_one_root_and_nothing_else():
     )
     env = _service(_compose(COMPOSE))["environment"]
     assert env["AMD_LIBRARY_ROOTS"] == "/library", env["AMD_LIBRARY_ROOTS"]
+
+
+def _dist_name(requirement: str) -> str:
+    """The distribution name out of a PEP 508 requirement string.
+
+    Only what this file needs: the name, normalised the way PyPI normalises it (`-` and
+    `.` folded to `_`, lowercased), so `py-cryptodome` and `py_cryptodome` are one name.
+    Extras, markers and specifiers are dropped -- the question here is *which* packages are
+    promised, never which versions.
+    """
+    name = re.split(r"[\s<>=!~;\[(]", requirement.strip(), maxsplit=1)[0]
+    return name.replace("-", "_").replace(".", "_").lower()
+
+
+def test_the_hub_environment_can_import_every_module_the_vendor_imports():
+    """The seam is one file; its *dependencies* are not, and that is the hazard.
+
+    `hub/` imports `src.*` in-process rather than through an installed `AppleMusicDecrypt`
+    package, so upstream's runtime dependencies have to be in the hub's environment too, and
+    they are maintained by hand in `hub/pyproject.toml`. The v3 pin is what that costs: the
+    client's `src/logger.py` does `from rich.console import Console` at module scope, and
+    `src/logger.py` is the first thing the seam imports, so a missing `rich` is a
+    `ModuleNotFoundError` from `RipperHost.start()` -- with a job already queued.
+
+    Every place that looks like it should have caught it passed, and the reasons are the
+    reason this test exists in this shape:
+
+    * comparing dependency *lists* misses it -- upstream's `pyproject.toml` never names
+      `rich`, which arrives as a dependency of `textual`;
+    * `uv sync --frozen` only has to satisfy the hub's declared list, so it passes;
+    * `build_gate.py` imports `hub.*` and never `src.*`, so the image builds and boots.
+
+    So the assertion is the property itself rather than a proxy for it: **every module the
+    vendored client imports must be importable from this interpreter**, which is the
+    interpreter `uv.lock` produced and therefore the one the image runs. `find_spec` is used
+    rather than a list comparison because it gets the hard half right for free: `bs4` from
+    `beautifulsoup4`, `Crypto` from `pycryptodome`, `google.protobuf` from a `protobuf` that
+    only `pywidevine` asks for -- all of those are correctly *present*, and none of them are
+    direct declarations. Nothing is executed; a spec is located and discarded.
+    """
+    vendor_root = REPO_ROOT / "AppleMusicDecrypt"
+    if not (vendor_root / "src").is_dir():
+        pytest.skip(
+            "no AppleMusicDecrypt checkout here, so upstream's imports cannot be read. CI "
+            "clones it at the Dockerfile's VENDOR_COMMIT before running the suite "
+            "(.github/workflows/test.yml); a fresh clone needs the same two commands "
+            "AGENTS.md records -- clone at VENDOR_COMMIT, copy config.example.toml. This "
+            "skip is not an exemption: the check runs wherever the seam can run at all."
+        )
+
+    imported: dict[str, str] = {}
+    for source in sorted(vendor_root.rglob("*.py")):
+        if "downloads" in source.parts:
+            continue
+        try:
+            tree = ast.parse(source.read_text(encoding="utf-8"))
+        except SyntaxError:
+            # A file the vendored tree carries for another interpreter version. It cannot
+            # be imported here either, so its imports are not this environment's problem.
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                names = [node.module]
+            else:
+                continue
+            for name in names:
+                imported.setdefault(name.split(".")[0], str(source.relative_to(vendor_root)))
+
+    # The client's own tree and entry point are not dependencies: `src` is what the seam
+    # imports by name after inserting the vendor root on sys.path, and a module beside
+    # `main.py` is upstream's own file.
+    local = {"src", "main", "tests", "scripts"}
+    missing = {
+        module: where
+        for module, where in imported.items()
+        if module not in local
+        and not (vendor_root / module).exists()
+        and not (vendor_root / "src" / module).exists()
+        and importlib.util.find_spec(module) is None
+    }
+    assert not missing, (
+        f"the vendored client imports these modules and this environment cannot: "
+        f"{sorted(missing.items())}. The hub imports `src.*` in-process, so a module "
+        f"upstream needs at import time has to be installed here -- otherwise `uv sync` "
+        f"succeeds, `build_gate.py` succeeds (it never imports `src.*`), the image builds and "
+        f"boots, and the first failure is a ModuleNotFoundError from `RipperHost.start()` "
+        f"with a job already queued. Add the distribution to the vendor dependency block in "
+        f"hub/pyproject.toml, run `cd hub && uv lock`, and record in that block why upstream "
+        f"needs it."
+    )
