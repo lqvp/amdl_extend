@@ -659,6 +659,31 @@ details.card > summary h1, details.card > summary h2 { margin: 0; }
 .summary-state.bad { color: var(--bad); font-weight: 600; }
 details.card > summary:hover h1, details.card > summary:hover h2 { color: var(--accent-ink); }
 
+/* -- wrapper lanes ---------------------------------------------------------
+ *
+ * A lane is one wrapper device with its own account, and the card that lists several is a
+ * stack of compact blocks: a heading line per lane and, under a lane that has no account,
+ * the same two fields the single-wrapper login card has. A `<ul>` of `<li>`s rather than
+ * the queue's table because a lane carries a form -- a login box is not a cell -- and the
+ * hairline between lanes is what keeps an entry with an error and a deadline apart from
+ * the next one. The stylesheet otherwise adds nothing: the states reuse `.summary-state`,
+ * the message `.error`, and the marker `.pill`. */
+#lane-list .lanes { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--sp-4); }
+#lane-list .lane { border-top: 1px solid var(--line); padding-top: var(--sp-3); }
+#lane-list .lane:first-child { border-top: 0; padding-top: 0; }
+.lane-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--sp-1) var(--sp-3);
+  margin: 0 0 var(--sp-2);
+}
+/* The state sits in a flex line, which already spaces it; the summary's own left margin
+ * would double that gap on the lane heading only. */
+.lane-head .summary-state { margin-left: 0; }
+#lane-list form { margin-top: var(--sp-2); }
+#lane-list form > button { margin-top: var(--sp-2); }
+
 /* The stream state is the page's one live indicator, so it is the page's one dot. It is
  * here as a `::before` keyed on `data-state` rather than a span, because `app.js` writes
  * the label with `textContent` and would otherwise delete it on the first frame. */

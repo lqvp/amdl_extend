@@ -1530,6 +1530,69 @@
     });
   }
 
+  /* -- wrapper lanes -------------------------------------------------------
+   *
+   * The single-wrapper card above has one login form and two endpoints, and the un-suffixed
+   * pair means *lane 0*. A second lane posts to `/api/wrapper/lanes/<index>/...` instead --
+   * pointing it at `/api/wrapper/login` would log lane 0 in a second time and leave the
+   * other lane's account exactly as it was, which is the trap the lane card exists for.
+   *
+   * One delegated handler for both steps of every lane, so the flow is the existing one and
+   * not a copy of it: `post`, `readForm`, `showError` and `reload` are the same helpers the
+   * card above uses. What differs is only the URL, built from the `data-lane-index` the
+   * template puts on the form, and the `0`/`1` sent with it: the login step answers with a
+   * challenge (the 2FA form is revealed and its deadline filled in) or with a finished
+   * restart (reload).
+   *
+   * `reload` is what "refresh the lanes list" means: the page arrives from the server with
+   * every lane's state, and a client-side re-render of that card would be a second
+   * implementation of it. Neither the password nor the code ever goes back into the DOM --
+   * `readForm` reads and posts, and a failure shows only the hub's own `detail`.
+   */
+  var laneList = document.getElementById("lane-list");
+  if (laneList) {
+    laneList.addEventListener("submit", function (event) {
+      var form = event.target.closest("form[data-lane-index]");
+      if (!form) return;
+      event.preventDefault();
+      var index = form.dataset.laneIndex;
+      var second = form.hasAttribute("data-lane-2fa");
+      showError("#lane-" + index + "-error", "");
+      post(
+        "/api/wrapper/lanes/" + index + (second ? "/login/2fa" : "/login"),
+        readForm(form)
+      ).then(function (result) {
+        if (!result.ok) {
+          showError("#lane-" + index + "-error", result.data.detail);
+          return;
+        }
+        if (!second && result.data.challenge_id) {
+          // The launcher polls the code for 60 s and then gives up, so the deadline is said
+          // out loud rather than left for the user to guess. Same wording as the card above.
+          var panel = laneList.querySelector(
+            'form[data-lane-2fa][data-lane-index="' + index + '"]'
+          );
+          if (panel) panel.hidden = false;
+          var deadline = laneList.querySelector(
+            '.lane[data-lane-index="' + index + '"] .lane-deadline'
+          );
+          if (deadline) {
+            var left = result.data.expires_in || 60;
+            deadline.textContent =
+              "The wrapper is waiting for a code. It gives up in " + left + "s.";
+          }
+          return;
+        }
+        reload(result);
+      }).catch(function () {
+        showError(
+          "#lane-" + index + "-error",
+          "Could not reach the hub to log in to lane " + index + "."
+        );
+      });
+    });
+  }
+
   var enqueue = document.getElementById("enqueue");
   if (enqueue) {
     /* The form remembers itself. One operator typing the same codec every session should

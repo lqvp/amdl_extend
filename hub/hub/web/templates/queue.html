@@ -68,6 +68,93 @@
   <p class="success" id="enqueue-feedback" role="status" aria-live="polite" hidden></p>
 </section>
 
+{#- **The lane list is rendered only when there is more than one lane.** With one lane the
+    page is the page it has always been: the wrapper card below describes the whole
+    deployment, and a list of one lane would be the same sentence twice. `wrapper_lanes` is
+    empty in that case (the page context skips the probe with it), so this block is not
+    merely hidden -- it is not in the page.
+
+    The order is the fix's order, and it is the reason the two unready states are not
+    collapsed: a lane with **no account** gets the login form, because the wrapper is up and
+    only an account is missing; a lane that is **not serving** gets its own `detail` and
+    nothing to click, because there is no login child to start until the launcher is looked
+    at. The single-wrapper card below keeps its rule -- `Log in` for the first, `Start` for
+    the second -- and this list is that rule asked of one lane at a time.
+
+    `action` is the endpoint the markup names; the script posts to the same URL, built from
+    `data-lane-index`, because the 2FA step has to append `/2fa` to it. The one path this
+    block must never name is the un-suffixed `/api/wrapper/login`: that is lane 0, so a lane
+    1 form pointed at it would log lane 0 in again and leave lane 1's account untouched.
+-#}
+{% if wrapper_lanes %}
+{%- set unready = wrapper_lanes | rejectattr('ready') | list %}
+<details class="card" id="lane-list"{% if unready %} open{% endif %}>
+  <summary>
+    <h2>Wrapper lanes</h2>
+    {%- if unready %}
+      <span class="summary-state bad">{{ unready | length }} of {{ wrapper_lanes | length }} need attention</span>
+    {%- else %}
+      <span class="summary-state ok">{{ wrapper_lanes | length }} lanes serving</span>
+    {%- endif %}
+  </summary>
+  <p class="muted small">
+    Each lane is its own wrapper device with its own Apple account. The card below describes
+    them together; an account is logged in on the lane it belongs to.
+  </p>
+  <ul class="lanes">
+    {% for lane in wrapper_lanes %}
+    <li class="lane" data-lane-index="{{ lane.index }}">
+      <p class="lane-head">
+        <strong>{{ lane.id }}</strong>
+        <span class="muted small">port {{ lane.port }}</span>
+        {% if lane.index == ripping_lane %}<span class="pill">primary</span>{% endif %}
+        {% if lane.ready %}
+          <span class="summary-state ok">serving{% if lane.regions %} &middot; {{ lane.regions | join(', ') }}{% endif %}</span>
+        {% elif lane.problem == 'no-account' %}
+          <span class="summary-state bad">no Apple account</span>
+        {% else %}
+          <span class="summary-state bad">not serving</span>
+        {% endif %}
+      </p>
+      {% if lane.problem %}
+        {#- The server's own words, verbatim: `no-account` says the wrapper is up and only
+            an account is missing, and `not serving` says where the reason is. The two are
+            never rewritten into one sentence here. -#}
+        <p class="error" role="alert">{{ lane.detail }}</p>
+      {% endif %}
+      {% if lane.problem == 'no-account' %}
+        <form class="lane-login" method="post"
+              action="/api/wrapper/lanes/{{ lane.index }}/login"
+              data-lane-index="{{ lane.index }}">
+          <label for="lane-{{ lane.index }}-apple-id">Apple ID</label>
+          <input id="lane-{{ lane.index }}-apple-id" name="username" type="email"
+                 autocomplete="username" required>
+          <label for="lane-{{ lane.index }}-password">Password</label>
+          <input id="lane-{{ lane.index }}-password" name="password" type="password"
+                 autocomplete="current-password" required>
+          <button type="submit">Log in to {{ lane.id }}</button>
+        </form>
+        {#- Hidden until the POST above answers with a challenge. The deadline is the
+            script's; this form only says which field and where it goes. -#}
+        <form class="lane-2fa" method="post"
+              action="/api/wrapper/lanes/{{ lane.index }}/login/2fa"
+              data-lane-index="{{ lane.index }}" data-lane-2fa hidden>
+          <p class="muted small lane-deadline"></p>
+          <label for="lane-{{ lane.index }}-code">2FA code</label>
+          <input id="lane-{{ lane.index }}-code" name="code" inputmode="numeric"
+                 autocomplete="one-time-code" required>
+          <button type="submit">Send the code</button>
+        </form>
+        {#- One error line per lane, shared by the two steps: `showError` writes the hub's
+            own `detail` into it, and nothing the user typed is ever put back here. -#}
+        <p class="error" id="lane-{{ lane.index }}-error" role="alert" hidden></p>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+</details>
+{% endif %}
+
 <details class="card" id="wrapper-state"
          data-problem="{{ wrapper.problem or '' }}"
          data-ready="{{ '1' if wrapper.ready else '0' }}"
@@ -86,7 +173,13 @@
   </summary>
   {% if wrapper.problem == 'no-account' %}
     <p class="error" role="alert">{{ wrapper.detail }}</p>
-    <button type="button" data-action="wrapper-login">Log in to Apple Music</button>
+    {#- With lanes, the login affordance belongs to the lane it logs in -- this button would
+        post to the un-suffixed endpoint, which is lane 0, while the block above offers lane 0
+        by name. Two controls for one action, one of them not saying which lane it means, is
+        how an operator logs the same lane in twice and never finds lane 1. -#}
+    {% if not wrapper_lanes %}
+      <button type="button" data-action="wrapper-login">Log in to Apple Music</button>
+    {% endif %}
   {% elif wrapper.problem == 'unavailable' %}
     <p class="error" role="alert">{{ wrapper.detail }}</p>
     <button type="button" data-action="wrapper-start">Start the wrapper</button>

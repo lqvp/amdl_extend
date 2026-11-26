@@ -9,21 +9,29 @@ script rebuilds, the palette the buttons resolve against. Fakes and fixtures com
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from web_support import (
     ALBUM_URL,
     PASSWORD,
+    SECRET,
+    FakeSupervisor,
+    _client,
     _expansion_with_three_usable_leaves,
     _store,
 )
 
 from hub.api import PUBLIC_STATIC, STATIC_DIR, TEMPLATES_DIR
+from hub.app import create_app
+from hub.config import load_settings
 from hub.jobs import JobStore
 from hub.library_scan import scan_roots
+from hub.wrapper_supervisor import observe_readiness
 
 
 async def test_the_security_headers_are_on_the_responses_that_matter(client, authed):
@@ -1240,3 +1248,244 @@ async def test_static_files_are_revalidated_rather_than_cached_heuristically(cli
         response = await client.get(path)
         assert response.status_code == 200, path
         assert response.headers.get("cache-control") == "no-cache", path
+
+
+# ---------------------------------------------------------------------------
+# Wrapper lanes: the page an operator gets when the deployment has more than one.
+#
+# The API's half lives in `test_api_jobs.py` -- the listing, the per-lane actions, two
+# simultaneous logins. This half is what the browser is handed: the card names its lanes,
+# every login form is addressed to its own lane, the two unready states still ask for
+# different things, and nothing the operator typed is rendered back.
+# ---------------------------------------------------------------------------
+
+
+class _LanePool:
+    """`WrapperPool`'s page-facing surface, over `web_support.FakeSupervisor` lanes.
+
+    `hub.api.wrapper` reads a pool as `lanes` + `ripping_lane` + the aggregate
+    `running`/`adopted`/`pid`/`bound_port`/`status()` members, and `lane_readiness()` for one
+    verdict per lane. Those are what this provides, and the supervisors underneath are the
+    fake this suite already uses for a single wrapper -- so this adds the *pool* shape, not
+    a second supervisor. `test_api_jobs.py` runs the real `WrapperPool` end to end; wiring
+    that up again here would make this file a test of the pool.
+
+    The injection point is used rather than `AMD_WRAPPER_LANES` because a page test varies
+    the lanes' *states* -- one no-account and one down in the same page -- and a real pool
+    starts every lane the same way.
+    """
+
+    def __init__(self, lanes, *, ports):
+        self._lanes = list(lanes)
+        self._ports = list(ports)
+
+    @property
+    def lanes(self):
+        return list(self._lanes)
+
+    @property
+    def specs(self):
+        return [
+            SimpleNamespace(id=f"lane{index}", port=port)
+            for index, port in enumerate(self._ports)
+        ]
+
+    @property
+    def ripping_lane(self):
+        return self._lanes[0]
+
+    @property
+    def running(self):
+        return any(lane.running for lane in self._lanes)
+
+    @property
+    def adopted(self):
+        return self.ripping_lane.adopted
+
+    @property
+    def pid(self):
+        return self.ripping_lane.pid
+
+    @property
+    def bound_port(self):
+        return self.ripping_lane.bound_port
+
+    async def status(self):
+        """The union of the running lanes' regions, as `WrapperPool.status` answers it."""
+        regions: list[str] = []
+        answered = False
+        for lane in self._lanes:
+            if not lane.running:
+                continue
+            answered = True
+            for region in (await lane.status()).get("regions") or ():
+                if region not in regions:
+                    regions.append(region)
+        if not answered:
+            raise RuntimeError("no wrapper lane answered /status")
+        return {"regions": regions}
+
+    async def lane_readiness(self):
+        return [await observe_readiness(lane) for lane in self._lanes]
+
+    async def start(self):
+        for lane in self._lanes:
+            await lane.start()
+
+    async def stop(self):
+        for lane in self._lanes:
+            await lane.stop()
+
+
+def _pool_app(tmp_path: Path, *, lanes: int, ripper):
+    """An app whose supervisor is a `_LanePool` of `lanes` fake lane supervisors."""
+    resolved = load_settings(
+        {
+            "AMD_PASSWORD": PASSWORD,
+            "AMD_SESSION_SECRET": SECRET,
+            "AMD_LIBRARY_ROOTS": str(tmp_path / "library"),
+            "AMD_DB_PATH": str(tmp_path / "hub.db"),
+            "AMD_WRAPPER_BASE_DIR": str(tmp_path / "wrapper-base"),
+        }
+    )
+    (tmp_path / "library").mkdir()
+    supervisors = [FakeSupervisor(regions=[]) for _ in range(lanes)]
+    pool = _LanePool(supervisors, ports=[12341 + index for index in range(lanes)])
+    app = create_app(resolved, supervisor=pool, ripper=ripper, autostart=False)
+    return app, pool
+
+
+@contextlib.asynccontextmanager
+async def _lane_client(app):
+    """A logged-in client on a `_pool_app`, with the lifespan entered and left."""
+    async with app.router.lifespan_context(app):
+        async with await _client(app) as http:
+            response = await http.post("/api/auth/login", json={"password": PASSWORD})
+            assert response.status_code == 200, response.text
+            yield http
+
+
+def _lane_blocks(body: str) -> list[str]:
+    """One `<li class="lane">` per lane, in page order, with its forms inside it."""
+    return re.findall(r'<li class="lane" data-lane-index="\d+">(.*?)</li>', body, re.S)
+
+
+async def test_one_lane_renders_no_lane_list_and_the_single_panel_is_unchanged(running, authed):
+    """`AMD_WRAPPER_LANES` unset is the page that shipped, not merely an equivalent one.
+
+    A deployment with one lane has one wrapper, and the card below is the whole story: a
+    list of one would repeat it in a second place, and the two would be read as two
+    things. So the page context does not even build the list (the readiness probe is
+    skipped with it), and the single-wrapper markup the other tests in this file pin is
+    what arrives. This is the regression bar for every operator who never sets the
+    variable.
+    """
+    body = _html_of(await authed.get("/queue"))
+
+    assert 'id="lane-list"' not in body, "one lane is not a list"
+    assert "data-lane-index" not in body
+    assert "Wrapper lanes" not in body
+    # The panel that has always been there, unchanged and still driving the un-suffixed API.
+    assert '<details class="card" id="wrapper-state"' in body
+    assert 'data-problem="unavailable"' in body
+    assert 'data-action="wrapper-start"' in body
+
+
+async def test_two_lanes_are_listed_and_each_login_form_targets_its_own_lane(tmp_path, ripper):
+    """A lane form posting to `/api/wrapper/login` would log lane 0 in a second time.
+
+    That un-suffixed route *is* lane 0 (`_login_on(state, 0, ...)`), so the trap is not a
+    404 anyone would notice: the second lane's form would report a challenge, lane 0's
+    child would wait for a code it was not owed, and lane 1's account would be exactly as
+    missing as before. The assertion is therefore each form's target, per lane, plus the
+    absence of the un-suffixed one anywhere in the page -- and the script's own half, which
+    is where the target is actually used.
+    """
+    app, pool = _pool_app(tmp_path, lanes=2, ripper=ripper)
+    for lane in pool.lanes:
+        # Up with no regions: two lanes a fresh install would have, so both offer login.
+        await lane.start()
+    async with _lane_client(app) as http:
+        body = _html_of(await http.get("/queue"))
+
+    assert 'id="lane-list"' in body
+    assert "Wrapper lanes" in body
+    assert "lane0" in body and "lane1" in body
+    for index in (0, 1):
+        assert f'data-lane-index="{index}"' in body
+        assert f'action="/api/wrapper/lanes/{index}/login"' in body, (
+            f"lane {index}'s login form does not name its lane"
+        )
+        assert f'action="/api/wrapper/lanes/{index}/login/2fa"' in body
+    assert 'action="/api/wrapper/login"' not in body, (
+        "an un-suffixed login form is lane 0; a second lane pointed at it is unreachable"
+    )
+
+    script = (WEB / "static/app.js").read_text(encoding="utf-8")
+    assert "form.dataset.laneIndex" in script, "the handler has to read the lane from the form"
+    assert '"/api/wrapper/lanes/" + index + (second ? "/login/2fa" : "/login")' in script, (
+        "the script posts to the lane-addressed pair, not the un-suffixed one"
+    )
+
+
+async def test_a_lane_with_no_account_offers_login_and_a_down_lane_does_not(tmp_path, ripper):
+    """The two unready lanes need different fixes, so they must not render alike.
+
+    `no-account` means the wrapper is up and answering `/status` and only an account is
+    missing: the fix is that lane's login form. `unavailable` means there is no process to
+    log into at all -- the fix is the launcher, and the lane's own `detail` says so. A page
+    that offered a login box for both would send the operator to a form whose launcher has
+    nothing to talk to; one that offered it for neither would leave a fresh install with no
+    way in.
+    """
+    app, pool = _pool_app(tmp_path, lanes=2, ripper=ripper)
+    await pool.lanes[0].start()  # up, regions == [] -> no-account; lane 1 stays down
+    async with _lane_client(app) as http:
+        body = _html_of(await http.get("/queue"))
+
+    blocks = _lane_blocks(body)
+    assert len(blocks) == 2, f"the page did not list one block per lane: {len(blocks)}"
+    account, down = blocks
+    assert "no Apple account" in account
+    assert "not serving" in down
+    assert 'action="/api/wrapper/lanes/0/login"' in account
+    assert "Log in from this page" in account, "the no-account detail has to ask for a login"
+    assert 'action="/api/wrapper/lanes/1/login"' not in down, (
+        "a down lane has no login child to reach; the launcher is the fix"
+    )
+    assert "no wrapper is running" in down, "the down lane keeps the supervisor's own words"
+
+
+async def test_the_lane_page_never_renders_what_was_typed_into_it(tmp_path, ripper):
+    """The password goes to the launcher's argv and the code to the child -- not the page.
+
+    The queue page is re-fetched after every login in the tests below (and by the script's
+    `reload`), so whatever the server interpolates would be shown to the next reader of the
+    tab. Neither the password, the 2FA code, nor even the Apple ID has any business in the
+    markup, and the inputs carry no `value=` that a server render could fill.
+    """
+    app, pool = _pool_app(tmp_path, lanes=2, ripper=ripper)
+    await pool.lanes[0].start()
+    password = "hunter2-do-not-render"
+    code = "918273"
+    username = "lane0@example.test"
+    async with _lane_client(app) as http:
+        login = await http.post(
+            "/api/wrapper/lanes/0/login", json={"username": username, "password": password}
+        )
+        assert login.status_code == 200, login.text
+        assert login.json()["challenge_id"]
+        done = await http.post("/api/wrapper/lanes/0/login/2fa", json={"code": code})
+        assert done.status_code == 200, done.text
+        body = _html_of(await http.get("/queue"))
+
+    assert password not in body
+    assert code not in body
+    assert username not in body
+
+    template = (TEMPLATES_DIR / "queue.html").read_text(encoding="utf-8")
+    for name in ('name="password"', 'name="code"'):
+        inputs = re.findall(r"<input[^>]*" + re.escape(name) + r"[^>]*>", template, re.S)
+        assert inputs, f"no input carries {name}"
+        for tag in inputs:
+            assert "value=" not in tag, f"{name} has a value attribute the server could fill"
