@@ -32,6 +32,7 @@ the other ready lanes in a shuffled order, and the track's affinity is only reco
 
 from __future__ import annotations
 
+import json
 import random
 import time
 from collections.abc import Iterable
@@ -108,7 +109,14 @@ class LaneRouter:
         self._affinity.pop(key, None)
 
     async def forward(
-        self, method: str, path: str, *, params: dict | None, body: bytes | None, key: str
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict | None,
+        body: bytes | None,
+        key: str,
+        available: list[int] | None = None,
     ) -> tuple[int, bytes, str]:
         """Try each lane in turn; return the first answer that is not a lane failure.
 
@@ -128,12 +136,20 @@ class LaneRouter:
         A track's affinity is recorded only on the answer that is actually returned, so a lane
         that failed never becomes a track's remembered lane.
         """
-        available = self.lane_ports()
+        # `available` is what can *serve*, not what exists: a lane that is up but has no
+        # account answers every request with `code != 0`, and routing a track there turns a
+        # healthy deployment into one that fails half its downloads. The caller passes the
+        # readiness-filtered list; the configured set is only the fallback for a caller that
+        # has no readiness view (a unit test).
+        ports = list(available) if available is not None else self.lane_ports()
+        if not ports:
+            raise LaneUnavailable(f"no wrapper lane can serve {path}: none is ready")
+        last_answer: tuple[int, bytes, str] | None = None
         last_error: Exception | None = None
         tried: set[int] = set()
         # `choose` is evaluated once, and `tried` is what stops a lane being asked twice: the
         # order it returns is a preference, not a queue that grows as lanes fail.
-        for port in self.choose(key, available):
+        for port in self.choose(key, ports):
             if port in tried:
                 continue
             tried.add(port)
@@ -154,10 +170,24 @@ class LaneRouter:
                     f"{port} answered {response.status_code} for {path}"
                 )
                 continue
+            content_type = response.headers.get("content-type", "application/json")
+            answer = (response.status_code, response.content, content_type)
+            if 200 <= response.status_code < 300 and _envelope_failed(response.content):
+                # A 2xx carrying `code != 0` is the lane *declining*: no account on it, its
+                # tokens expired, its FairPlay lease wedged. `lite` reports every error inside
+                # the envelope, so the status cannot tell that apart from a verdict about the
+                # request -- a sibling attempt can: if every lane declines, the last answer is
+                # returned and the client sees the catalogue's own refusal, which is what makes
+                # this safe to try rather than a way to hide a real 404.
+                #
+                # Deliberately not applied to 4xx: that status is the lane saying the *request*
+                # is wrong, and asking a sibling would ask the same question again.
+                last_answer = answer
+                continue
             self.remember(key, port)
-            return response.status_code, response.content, response.headers.get(
-                "content-type", "application/json"
-            )
+            return answer
+        if last_answer is not None:
+            return last_answer
         raise LaneUnavailable(
             f"no wrapper lane could serve {path}: {last_error!r}" if last_error else
             f"no wrapper lane could serve {path}"
@@ -165,6 +195,22 @@ class LaneRouter:
 
     async def close(self) -> None:
         await self._client.aclose()
+
+
+def _envelope_failed(content: bytes) -> bool:
+    """Whether a 200 body is actually a refusal.
+
+    `lite` and the client agree that `code == 0` is success and anything else is an error, and
+    the transport status is always 200 for both. Anything unparseable is treated as failure so
+    a broken lane is retried rather than returned.
+    """
+    try:
+        payload = json.loads(content)
+    except (ValueError, TypeError):
+        return True
+    if not isinstance(payload, dict):
+        return True
+    return payload.get("code", 0) != 0
 
 
 class LaneUnavailable(RuntimeError):
@@ -232,8 +278,16 @@ def create_router_app(router: LaneRouter, *, ready_ports):
                 }
             )
         try:
+            # The ready lanes, per request: a lane can finish logging in, or lose its account,
+            # at any moment, and a cached list would keep sending tracks to it either way.
+            ports = await ready_ports()
             status_code, content, content_type = await router.forward(
-                request.method, path, params=params, body=body, key=str(key)
+                request.method,
+                path,
+                params=params,
+                body=body,
+                key=str(key),
+                available=ports,
             )
         except LaneUnavailable as exc:
             return JSONResponse({"code": -1, "msg": str(exc), "data": None})

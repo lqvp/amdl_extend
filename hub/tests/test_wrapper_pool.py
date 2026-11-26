@@ -36,7 +36,7 @@ from hub.wrapper_pool import (
     lane_specs,
     router_port,
 )
-from hub.wrapper_supervisor import SupervisorError
+from hub.wrapper_supervisor import Readiness, SupervisorError
 
 HOST = "127.0.0.1"
 # The production shape: `--base-dir` is a path inside the launcher's chroot, and the hub
@@ -46,18 +46,21 @@ BINARY_NAME = "wrapper-lite-rootless"
 HEX16 = re.compile(r"^[0-9a-f]{16}$")
 
 
-def _settings(*, lanes: int = 1, binary: Path, port: int = 12340) -> Settings:
+def _settings(
+    *, lanes: int = 1, binary: Path, port: int = 12340, concurrency: int | None = None
+) -> Settings:
     """`Settings` as `load_settings` would build it, with the wrapper under `binary`."""
-    return load_settings(
-        {
-            "AMD_PASSWORD": "x",
-            "AMD_LIBRARY_ROOTS": "/library",
-            "AMD_WRAPPER_BINARY": str(binary),
-            "AMD_WRAPPER_BASE_DIR": str(BASE),
-            "AMD_WRAPPER_PORT": str(port),
-            "AMD_WRAPPER_LANES": str(lanes),
-        }
-    )
+    env = {
+        "AMD_PASSWORD": "x",
+        "AMD_LIBRARY_ROOTS": "/library",
+        "AMD_WRAPPER_BINARY": str(binary),
+        "AMD_WRAPPER_BASE_DIR": str(BASE),
+        "AMD_WRAPPER_PORT": str(port),
+        "AMD_WRAPPER_LANES": str(lanes),
+    }
+    if concurrency is not None:
+        env["AMD_RIP_CONCURRENCY"] = str(concurrency)
+    return load_settings(env)
 
 
 def _binary(tmp_path: Path) -> Path:
@@ -255,9 +258,16 @@ class _StubSupervisor:
     async def stop(self) -> None:
         return None
 
-    async def wait_until_unavailable(self) -> None:
+    async def wait_until_unavailable(self):
         self.entered_wait.set()
         await self.release.wait()
+        # A lane that has become unavailable is not running: that is what the real supervisor
+        # reports once its child is gone, and the pool re-reads it to decide whether the whole
+        # deployment is actually down rather than merely having been down at some point.
+        self.running = False
+        # The real supervisor answers with a verdict and the scheduler's guard reads `.kind`
+        # off it. A double returning `None` here is how the pool's own `None` looked fine.
+        return Readiness(kind="down", regions=(), detail="the stub lane stopped")
 
 
 @pytest.fixture
@@ -405,3 +415,189 @@ def test_log_lines_name_the_lane_only_when_there_are_several(supervisors):
     pair.lane(0).log_sink("wrapper ready")
     pair.lane(1).log_sink("wrapper ready")
     assert lines == ["[lane0] wrapper ready", "[lane1] wrapper ready"]
+
+def test_asking_for_more_lanes_than_workers_says_so(tmp_path):
+    """The trap: lanes and concurrency look like they multiply, and they do not.
+
+    `AMD_RIP_CONCURRENCY` is the hub's single worker pool -- the rip path has one wrapper URL and
+    no notion of a lane -- so four lanes with a concurrency of two keep two devices idle for the
+    whole run. Nothing fails: the account slots are spent, the downloads are correct, and the
+    only symptom is that adding lanes stopped helping. That is exactly the shape of failure this
+    repository turns into a sentence, so it is a warning rather than a silent trim.
+
+    It is deliberately *not* an error. Spare lanes are a legitimate configuration -- a lane
+    mid-login, a lane whose account was logged out, a deployment that will raise the concurrency
+    later -- so refusing to start would be wrong.
+    """
+    from hub.wrapper_pool import idle_lane_warning
+
+    assert idle_lane_warning(_settings(lanes=1, binary=_binary(tmp_path))) is None
+    assert idle_lane_warning(
+        _settings(lanes=4, binary=_binary(tmp_path), concurrency=4)
+    ) is None
+
+    warning = idle_lane_warning(
+        _settings(lanes=4, binary=_binary(tmp_path), concurrency=2)
+    )
+    assert warning is not None
+    assert "AMD_WRAPPER_LANES=4" in warning and "AMD_RIP_CONCURRENCY=2" in warning
+    # The number that is idle, because "some lanes are idle" is not actionable on its own.
+    assert "2 lane(s) will sit idle" in warning
+
+
+async def test_wait_until_unavailable_answers_with_a_verdict(supervisors):
+    """The trap: a pool that waits correctly and returns nothing.
+
+    The scheduler's guard (`_wait_for_wrapper_loss`) does `readiness = await
+    supervisor.wait_until_unavailable()` and then reads `readiness.kind` to decide whether to
+    cancel an in-flight rip. A pool returning `None` therefore did not "fail to report nicely":
+    it raised `AttributeError: 'NoneType' object has no attribute 'kind'` inside the guard of
+    every running rip, and a queue of 679 tracks failed at once. The return value is part of the
+    interface the callers already relied on, which is why the real supervisor has always had it.
+
+    The double returning a verdict is the other half: a stub that answered `None` here is how
+    this went unnoticed, since the pool was then faithfully returning what it was given.
+    """
+    pool = _pool(2)
+    waiting = asyncio.create_task(pool.wait_until_unavailable())
+    await _until(lambda: all(lane.entered_wait.is_set() for lane in pool.lanes))
+    for lane in pool.lanes:
+        lane.release.set()
+
+    verdict = await asyncio.wait_for(waiting, 1.0)
+
+    assert isinstance(verdict, Readiness), (
+        "the pool must answer with a Readiness; the scheduler's guard reads `.kind` off it"
+    )
+    assert verdict.kind in {"down", "unreachable"}
+
+
+# -- start(): one lane down is not the pool down ----------------------------
+#
+# `startup_error` is a single hub-wide field, so a lane's failure has two ways to become a
+# lie: raise for a pool that is serving, or say nothing at all when it is not.
+
+
+class _RecordingLane:
+    """A lane double that records how it was built and can refuse to start.
+
+    `_StubSupervisor` models a lane that comes up, which cannot express either half of what
+    `start()` has to get right: a lane that fails while its neighbour works, and the
+    constructor arguments the pool hands the real supervisor. `running` is derived from the
+    plan rather than assigned, because that is what a failed `start()` really leaves behind
+    -- no child -- so a double that still reported itself up would hide the bug.
+    """
+
+    plan: dict[int, dict] = {}
+    built: list[_RecordingLane] = []
+
+    def __init__(
+        self, *, binary, base_dir, host, port, log_sink, device_info=None, **kwargs
+    ) -> None:
+        self.port = port
+        self.log_sink = log_sink
+        self.constructed_with = kwargs
+        self.fails = _RecordingLane.plan.get(port, {}).get("fails_to_start", False)
+        self.running = not self.fails
+        _RecordingLane.built.append(self)
+
+    async def start(self) -> None:
+        if self.fails:
+            raise SupervisorError(f"nothing answered on port {self.port}")
+
+    async def status(self) -> dict:
+        return {"regions": ["jp"]}
+
+    async def stop(self) -> None:
+        return None
+
+
+@pytest.fixture
+def recording_lanes(monkeypatch):
+    """Patch the class the pool constructs, with a fresh plan for every test."""
+    _RecordingLane.plan = {}
+    _RecordingLane.built = []
+    monkeypatch.setattr(wrapper_pool, "WrapperSupervisor", _RecordingLane)
+    return _RecordingLane
+
+
+def _pool_collecting(lanes: int, lines: list[str]) -> WrapperPool:
+    """A pool whose `log_sink` keeps the lines, so a failure's attribution is assertable."""
+    return WrapperPool(
+        [_spec(index) for index in range(lanes)],
+        binary=Path("/usr/local/bin") / BINARY_NAME,
+        host=HOST,
+        log_sink=lines.append,
+    )
+
+
+async def test_one_lane_failing_to_start_does_not_fail_the_pool(recording_lanes):
+    """The trap: raising for the first lane that failed while the rest are serving.
+
+    `startup_error` is one hub-wide field and the page renders it as "the wrapper did not
+    start". Raised because lane 1 could not bind, it would claim the whole wrapper is down
+    while lane 0 answers `/status` and can download perfectly -- so the operator is sent to
+    restart a deployment whose only problem is one lane, and the work lane 0 could serve is
+    held behind that restart.
+    """
+    recording_lanes.plan = {12340: {"fails_to_start": True}}
+    lines: list[str] = []
+    pool = _pool_collecting(2, lines)
+
+    await pool.start()
+
+    assert pool.running is True, "lane 1 came up, so the pool is serving"
+    assert pool.lane(1).running is True
+    said = "\n".join(lines)
+    assert "[lane0]" in said, "a failed lane must be attributable in the log"
+    assert "nothing answered on port 12340" in said, (
+        "the lane's own error is the diagnosis; a line without it is unattributable later"
+    )
+    assert "[lane1]" not in said, (
+        "the log named the lane that is answering as though it were the failure"
+    )
+
+
+async def test_every_lane_failing_to_start_raises_with_a_lane_named(recording_lanes):
+    """The trap: swallowing every failure once one of them became tolerable.
+
+    With no lane running there is no deployment to serve, so a `start()` that returned
+    normally would leave the hub believing it had a wrapper it does not: the API would answer
+    `running: false` and no error would be recorded, so nothing tells the operator to look at
+    the lanes. The password goes in the message too, because with n lanes "the wrapper did
+    not start" does not say which one to inspect.
+    """
+    recording_lanes.plan = {
+        12340: {"fails_to_start": True},
+        12341: {"fails_to_start": True},
+    }
+    pool = _pool(2)
+
+    with pytest.raises(SupervisorError) as excinfo:
+        await pool.start()
+
+    message = str(excinfo.value)
+    assert re.search(r"lane[01] \(\d+\) failed to start: ", message), message
+    assert "nothing answered on port" in message, (
+        "the lane's own failure is the only diagnosis there is"
+    )
+    assert pool.running is False
+
+
+def test_every_lane_is_told_it_may_run_without_an_account(recording_lanes):
+    """The wiring without which the kept-alive lane never reaches production.
+
+    The supervisor's flag defaults to False -- the single-wrapper contract, raise and tear
+    down so the page can retry. A pool that left the default in place would fail every lane
+    above the first on its first boot, because a lane with no Apple account on it is exactly
+    what a new lane is; and the login box that would fix it only exists for a lane that is
+    running. The behaviour would be implemented in `wrapper_supervisor` and unreachable from
+    the hub, which is the shape of bug that looks like "the lane just will not start".
+    """
+    pool = _pool(3)
+
+    told = [lane.constructed_with["keep_running_without_account"] for lane in pool.lanes]
+
+    assert told == [True, True, True], (
+        "a lane is expected to boot with no account; the supervisor default tears it down"
+    )

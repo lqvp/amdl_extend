@@ -45,6 +45,7 @@ import pytest
 
 from hub.wrapper_supervisor import (
     CHILD_TWOFA_WINDOW,
+    NoAccountLoggedIn,
     Readiness,
     SupervisorError,
     WrapperSupervisor,
@@ -857,6 +858,134 @@ async def test_a_wrapper_that_never_comes_up_says_so(
     message = str(excinfo.value)
     assert "did not become ready" in message
     assert "no account is logged in" not in message
+
+
+# --- no account: the one readiness failure a lane keeps alive --------------
+#
+# `keep_running_without_account` is a policy switch rather than a variant of the message,
+# so each side of it is pinned and, on the permissive side, the *other* failure kinds are
+# pinned too -- otherwise the flag would silently become "ignore any readiness failure".
+
+
+async def test_a_wrapper_with_no_account_is_torn_down_by_default(
+    fake_launcher_no_regions, tmp_path
+):
+    """The default must leave no child behind, because that is what makes a retry possible.
+
+    `start()` raising is how the page offers "start it again", and a wrapper left alive holds
+    the port that retry needs: the second attempt would fail on `EADDRINUSE` and the user
+    would be told the wrapper is broken while a healthy one sits on the port. Tearing it down
+    is not the loss it looks like either -- login runs its own short-lived child, so a
+    wrapper with no account is still loggable whether or not this process survived.
+    """
+    before = set(_stub_pids())
+    sup = _supervisor(fake_launcher_no_regions, tmp_path, startup_timeout=1.0)
+
+    with pytest.raises(NoAccountLoggedIn) as excinfo:
+        await sup.start()
+
+    assert isinstance(excinfo.value, SupervisorError), (
+        "every caller catches SupervisorError; the subclass must not slip past one"
+    )
+    assert not sup.running
+    assert set(_stub_pids()) == before, (
+        "a failed start left the stub running, so the retry has no port to bind"
+    )
+
+
+async def test_a_wrapper_with_no_account_is_kept_alive_when_asked(
+    fake_launcher_no_regions, tmp_path
+):
+    """With the flag, the same wrapper is a success and the child must stay up.
+
+    A lane above the first boots with no account *by design*, and the login box that fixes
+    that is rendered next to a lane that is `running` and whose `/status` says `no-account`.
+    Tear the child down here, as the single-wrapper contract does, and the only route out of
+    the state -- log in through that lane -- goes with it.
+    """
+    sup = _supervisor(
+        fake_launcher_no_regions,
+        tmp_path,
+        startup_timeout=1.0,
+        keep_running_without_account=True,
+    )
+    try:
+        await sup.start()
+
+        assert sup.running
+        assert sup.pid is not None and sup.pid in _stub_pids(), (
+            "start() reported success but no child is alive to log in to"
+        )
+        assert (await sup.status())["regions"] == [], (
+            "the caller renders the login box from this payload; raising here reads as a "
+            "broken lane instead of a missing account"
+        )
+        assert (await observe_readiness(sup)).kind == "no-account"
+    finally:
+        await sup.stop()
+
+    assert sup.pid is None, "stop() left the lane's child running"
+
+
+async def test_the_no_account_flag_does_not_tolerate_a_readiness_timeout(
+    fake_launcher_hang, tmp_path
+):
+    """A hang is not a missing account, and keeping that child alive would be worse.
+
+    Nothing would ever log in to a wrapper whose `/status` never answers, so the lane would
+    sit there counted as `running` -- the pool's `running` is "any lane up", and the
+    scheduler hands work to whichever lane can serve -- while it can serve nothing at all.
+    The separate exception class exists for exactly this split, so the flag is tested on
+    both sides of it rather than only where it helps.
+    """
+    before = set(_stub_pids())
+    sup = _supervisor(
+        fake_launcher_hang,
+        tmp_path,
+        startup_timeout=1.0,
+        keep_running_without_account=True,
+    )
+
+    with pytest.raises(SupervisorError) as excinfo:
+        await sup.start()
+
+    assert not isinstance(excinfo.value, NoAccountLoggedIn), (
+        "a wrapper that never answered was reported as a missing account"
+    )
+    assert "did not become ready" in str(excinfo.value)
+    assert not sup.running
+    assert set(_stub_pids()) == before, "the timed-out child was left running"
+
+
+async def test_the_no_account_flag_does_not_tolerate_a_crashed_child(
+    fake_launcher_crash, tmp_path
+):
+    """A dead child is the other failure the flag must not absorb.
+
+    Kept alive, "crashed" would be indistinguishable from "waiting for a login": `running`
+    would be false anyway and the pool would count a lane with nothing behind it. A crash has
+    to reach the caller as the failure it is, carrying the launcher's own last words, and the
+    child must not survive as a corpse the retry cannot reuse.
+    """
+    before = set(_stub_pids())
+    sup = _supervisor(
+        fake_launcher_crash,
+        tmp_path,
+        max_restarts=0,
+        keep_running_without_account=True,
+    )
+
+    with pytest.raises(SupervisorError) as excinfo:
+        await sup.start()
+
+    assert not isinstance(excinfo.value, NoAccountLoggedIn)
+    assert "mkdir ./rootfs/proc failed" in str(excinfo.value), (
+        "the launcher's own last words are the whole diagnosis"
+    )
+    assert not sup.running
+    assert set(_stub_pids()) == before, "the crashed child was left behind"
+
+
 
 
 # --- runtime auto-restart --------------------------------------------------

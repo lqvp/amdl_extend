@@ -214,6 +214,11 @@ holds the why-and-how at length; the invariants are:
 - **The router's `/status` is lite-shaped on purpose**: `regions` only. `clientCount`/`ready`
   are what make the client think it is talking to `wrapper-manager` and start its own HTTP
   login — login is the hub's job.
+- **`AMD_RIP_CONCURRENCY` is the hub's, not a lane's.** There is one worker pool and one wrapper
+  URL, so n lanes do not multiply it; the router spreads the workers across lanes. `lanes` above
+  `rip_concurrency` leaves lanes idle, which is logged at startup
+  (`wrapper_pool.idle_lane_warning`) rather than corrected — silently clamping would be a
+  throughput claim nobody could check.
 
 ### Library roots
 

@@ -173,6 +173,33 @@ def _device_info_for(index: int, base_dir: Path, host_base: Path) -> str:
     return f"{DEVICE_INFO_PREFIX}/{existing}"
 
 
+def idle_lane_warning(settings: Settings) -> str | None:
+    """Say so when the configuration asks for more lanes than the pool can keep busy.
+
+    `AMD_RIP_CONCURRENCY` is the number of workers in the hub's **single** pool, not a
+    per-device number: the rip path has no notion of a lane (`WrapperClient` is one
+    process-wide singleton behind one URL), so n lanes do not multiply the concurrency. What
+    the router does is spread those workers across lanes.
+
+    The consequence is the kind of failure this repository keeps having to make visible: ask for
+    four lanes, leave the concurrency at 4 (or lower), and everything works -- downloads just
+    never use more than that many lanes at once, so the extra devices sit idle and the account
+    slots they consume buy nothing. It is not an error (there are legitimate reasons to have
+    spare lanes), so it is a log line rather than a refusal.
+    """
+    lanes = settings.wrapper_lanes
+    concurrency = settings.rip_concurrency
+    if lanes <= concurrency:
+        return None
+    idle = lanes - concurrency
+    return (
+        f"AMD_WRAPPER_LANES={lanes} but AMD_RIP_CONCURRENCY={concurrency}: at most "
+        f"{concurrency} track(s) rip at once, so {idle} lane(s) will sit idle and the Apple "
+        f"device slots they hold buy nothing. AMD_RIP_CONCURRENCY is the whole hub's "
+        f"concurrency, not one device's -- raise it to at least {lanes} to use every lane."
+    )
+
+
 def router_port(settings: Settings) -> int:
     """The port the client's baked `[instance] url` names, i.e. where lanes are multiplexed."""
     return settings.wrapper_port
@@ -196,6 +223,7 @@ class WrapperPool:
         binary: Path,
         host: str,
         log_sink,
+        router_port: int | None = None,
         **supervisor_kwargs: object,
     ) -> None:
         self._specs = list(specs)
@@ -203,6 +231,12 @@ class WrapperPool:
         # of log lines every existing deployment already greps. The prefix appears when it
         # earns its place: the moment a second lane exists.
         prefix = len(self._specs) > 1
+        # Kept for the pool's own lines: a lane that fails to start is reported here, because
+        # `startup_error` is a single hub-wide field and cannot speak for one lane out of n.
+        self._log_sink = log_sink
+        #: Where lanes are multiplexed for the client, when they are. `None` is the single-lane
+        #: deployment, where the lane *is* the endpoint.
+        self._router_port = router_port
         self._lanes = [
             WrapperSupervisor(
                 binary=binary,
@@ -211,6 +245,12 @@ class WrapperPool:
                 port=spec.port,
                 device_info=spec.device_info,
                 log_sink=_lane_sink(log_sink, spec, prefix=prefix),
+                # A lane is expected to boot with no account: that is what the per-lane login
+                # box is for, and it only exists while the lane runs. With a single lane the
+                # historical contract is kept instead -- `start()` raises and leaves no child,
+                # so the page can offer a retry -- because that is the deployment everyone
+                # already has, and "identical for N=1" was the bar this was built to.
+                keep_running_without_account=prefix,
                 **supervisor_kwargs,
             )
             for spec in self._specs
@@ -248,11 +288,28 @@ class WrapperPool:
 
     @property
     def pid(self) -> int | None:
-        return self.ripping_lane.pid
+        """The pid of the one wrapper, or `None` when there is more than one.
+
+        With lanes there is no single process for a deployment of n, and reporting lane 0's
+        pid under a card that describes them together is the kind of half-true number this
+        repository keeps having to remove: it is right until lane 0 restarts, and then it names
+        a process that does not exist. The per-lane pids are in `GET /api/wrapper/lanes`.
+        """
+        if len(self._lanes) > 1:
+            return None
+        return self._lanes[0].pid
 
     @property
     def bound_port(self) -> int | None:
-        return self.ripping_lane.bound_port
+        """The port a *client* of this deployment talks to.
+
+        With lanes that is the router's, not any lane's: the client's `[instance] url` names
+        the router, and lane 0 listens one above it. Returning lane 0's port -- which is what
+        this did -- put a number on the page that the client never uses.
+        """
+        if self._router_port is not None:
+            return self._router_port
+        return self._lanes[0].bound_port
 
     async def start(self) -> None:
         """Start every lane at once.
@@ -266,6 +323,16 @@ class WrapperPool:
         )
         failures = [r for r in results if isinstance(r, BaseException)]
         if not failures:
+            return
+        # One lane failing is not the deployment failing: the pool is still serving, and the
+        # other lanes can still download. Raising here would put "the wrapper did not start" on
+        # a page where one lane is answering perfectly, and `startup_error` is a single field --
+        # so it would speak for a lane that is fine. Every failure is logged with its lane
+        # instead, and the exception is only raised when nothing came up at all.
+        for spec, result in zip(self._specs, results, strict=True):
+            if isinstance(result, BaseException):
+                self._log_sink(f"[{spec.id}] did not start: {result}")
+        if any(lane.running for lane in self._lanes):
             return
         # Report the first failure with the lane named, because "the wrapper did not start"
         # with several lanes is not an actionable sentence. The rest are not lost -- each lane
@@ -282,13 +349,37 @@ class WrapperPool:
             *(lane.stop() for lane in self._lanes), return_exceptions=False
         )
 
-    async def wait_until_unavailable(self) -> None:
-        """Return once **every** lane is unavailable.
+    async def wait_until_unavailable(self) -> Readiness:
+        """Wait until **every** lane is unavailable, and say what the last one reported.
 
         A pool is not lost while one lane can still serve; treating one lane's death as the
         pool's would cancel a rip that is running happily on another.
+
+        **The return value is not decoration.** The scheduler's guard calls this and reads
+        `.kind` off the answer to decide whether to cancel an in-flight rip
+        (`scheduler._wait_for_wrapper_loss`). Returning `None` there is not a missing nicety: it
+        is an `AttributeError` inside the guard, raised for every track being ripped, which is
+        how a whole queue failed at once with `'NoneType' object has no attribute 'kind'`.
         """
-        await asyncio.gather(*(lane.wait_until_unavailable() for lane in self._lanes))
+        while True:
+            verdicts = await asyncio.gather(
+                *(lane.wait_until_unavailable() for lane in self._lanes)
+            )
+            # Re-checked, not assumed. `asyncio.Event` has already returned to the lanes that
+            # were down when this wait started, so a lane that came back in the meantime is
+            # counted by nothing -- and the guard would cancel rips against a stale `down` for
+            # a deployment that is serving. Waiting again is safe: the lanes that are still up
+            # block this loop, and the ones that are down return immediately but `running`
+            # keeps the loop from spinning for ever.
+            if not self.running:
+                break
+        # The first verdict that actually claims the lane is gone. Every one of them has, by
+        # the time `gather` returns -- the loop above cannot finish otherwise -- so this is
+        # only about which sentence the parked job carries.
+        for verdict in verdicts:
+            if verdict is not None and verdict.kind in {"down", "unreachable"}:
+                return verdict
+        return verdicts[0]
 
     async def status(self) -> dict:
         """The aggregate `/status` payload: the union of what the answering lanes report.

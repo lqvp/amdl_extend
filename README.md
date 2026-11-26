@@ -181,6 +181,18 @@ It is off by default, and raising it is a trade rather than a speed dial:
   actually hitting is Apple's per-account rate limit, more lanes will not move it. Try `2`,
   watch whether a long queue drains faster, and only then raise it.
 
+**`AMD_RIP_CONCURRENCY` is the whole hub's concurrency, not one device's.** The rip path has
+no notion of a lane — it has one wrapper URL and one pool of workers — so n lanes do not
+multiply it: the router spreads those workers across the lanes. Ask for four lanes with the
+default concurrency of `4` and you get four rips at once, roughly one per lane. Ask for four
+lanes with `AMD_RIP_CONCURRENCY=2` and two lanes are idle at all times, which the hub says in
+the log at startup rather than trimming the lanes for you. As a starting point:
+
+```bash
+AMD_WRAPPER_LANES=4
+AMD_RIP_CONCURRENCY=4      # one rip per lane; raise it if tracks are still waiting
+```
+
 Two things about the implementation are worth knowing when something looks wrong:
 
 - The lane on `AMD_WRAPPER_PORT` (12340) is the first one and it is not a wrapper above one

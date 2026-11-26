@@ -493,3 +493,127 @@ async def test_lane_unavailable_becomes_an_envelope_not_a_500():
     assert response.status_code == 200
     assert response.json()["code"] != 0
     assert "no wrapper lane could serve" in response.json()["msg"]
+
+async def test_a_lane_that_declines_in_its_envelope_is_retried(unshuffled):
+    """The trap: `lite` answers everything with HTTP 200, so `code != 0` is the only evidence.
+
+    A lane that is up but has no Apple account answers `/m3u8` with `{"code": 404, ...}` and a
+    200 status. Treating that as "the answer" gives the track to a device that cannot serve it,
+    records the affinity there, and the client reports a download failure for a track another
+    lane would have fetched. It is also the *expected* state of every lane above the first until
+    somebody logs in, so it is the common case, not an edge one.
+    """
+    router = _router((LANE_A, LANE_B))
+    declining = httpx.Response(
+        200,
+        content=b'{"code":404,"msg":"failed to get m3u8","data":null}',
+        headers={"content-type": JSON},
+    )
+    client = _ForwardClient(
+        {
+            LANE_A: declining,
+            LANE_B: httpx.Response(200, content=OK_BODY, headers={"content-type": JSON}),
+        }
+    )
+    router._client = client
+
+    status, content, _ = await router.forward(
+        "GET", "/m3u8", params={"adamId": TRACK}, body=None, key=TRACK
+    )
+
+    assert (status, content) == (200, OK_BODY)
+    assert router.choose(TRACK, [LANE_A, LANE_B])[0] == LANE_B, (
+        "the declining lane must not become the track's lane"
+    )
+
+
+async def test_when_every_lane_declines_the_client_sees_the_refusal(unshuffled):
+    """And the other half: a genuine "this track is not available" must still reach the caller.
+
+    Every lane declining is the catalogue's answer, not a routing problem -- so the last one is
+    returned rather than turned into a router error, which would replace a precise message with
+    a generic one.
+    """
+    router = _router((LANE_A, LANE_B))
+    refusal = b'{"code":404,"msg":"no such track","data":null}'
+    client = _ForwardClient(
+        {
+            LANE_A: httpx.Response(200, content=refusal, headers={"content-type": JSON}),
+            LANE_B: httpx.Response(200, content=refusal, headers={"content-type": JSON}),
+        }
+    )
+    router._client = client
+
+    status, content, _ = await router.forward(
+        "GET", "/m3u8", params={"adamId": TRACK}, body=None, key=TRACK
+    )
+
+    assert status == 200
+    assert b"no such track" in content
+
+
+async def test_a_track_is_never_sent_to_a_lane_that_cannot_serve_it(unshuffled):
+    """The trap: routing over the *configured* lanes instead of the ready ones.
+
+    A lane is up the whole time it waits for somebody to log in, so "running" is not "can
+    serve". Routing a track there produces a failure the user reads as a broken download, and
+    the live deployment showed it: with two lanes and one account, the un-logged-in lane took
+    the majority of the metadata calls.
+    """
+    router = _router((LANE_A, LANE_B))
+    client = _ForwardClient(
+        {LANE_B: httpx.Response(200, content=OK_BODY, headers={"content-type": JSON})}
+    )
+    router._client = client
+
+    # Only lane B is ready.
+    status, content, _ = await router.forward(
+        "GET", "/m3u8", params={"adamId": TRACK}, body=None, key=TRACK, available=[LANE_B]
+    )
+
+    assert (status, content) == (200, OK_BODY)
+    assert client.asked == [LANE_B], (
+        f"a lane outside the ready set was asked: {client.asked}"
+    )
+
+
+async def test_no_ready_lane_is_an_error_not_a_guess(unshuffled):
+    """And when nothing is ready, say so instead of asking a lane that cannot answer."""
+    router = _router((LANE_A, LANE_B))
+    router._client = _ForwardClient({})
+
+    with pytest.raises(LaneUnavailable):
+        await router.forward(
+            "GET", "/m3u8", params={"adamId": TRACK}, body=None, key=TRACK, available=[]
+        )
+
+
+async def test_the_asgi_route_hands_the_ready_set_to_the_router():
+    """The trap: computing who can serve and then forwarding to the configured set anyway.
+
+    `forward` already refuses to ask a lane outside the `available` list it is given, which is
+    worth nothing if `routed` never gives it one -- and no test here could notice, because these
+    tests call `forward` themselves. This is the one line between the app and the router, so it
+    is pinned where the app actually serves the request: through the ASGI handler, with the same
+    `ready_ports` callback the lifespan builds.
+    """
+    router = _router((LANE_A, LANE_B))
+    seen: list[list[int] | None] = []
+
+    async def recorder(method, path, *, params, body, key, available=None):
+        seen.append(available)
+        return 200, OK_BODY, JSON
+
+    router.forward = recorder
+
+    async def only_lane_a() -> list[int]:
+        return [LANE_A]
+
+    app = create_router_app(router, ready_ports=only_lane_a)
+    response = await _call(app, f"/m3u8?adamId={TRACK}")
+
+    assert response.status_code == 200
+    assert seen == [[LANE_A]], (
+        "the routed handler forwarded without the readiness-filtered list, so the router was "
+        "free to choose a lane that is up but has no account -- the live failure"
+    )

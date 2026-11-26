@@ -228,6 +228,17 @@ class SupervisorError(RuntimeError):
     """
 
 
+class NoAccountLoggedIn(SupervisorError):
+    """The wrapper is up and answering, and simply has no Apple account on it.
+
+    A subclass rather than a message convention because callers have to act on it differently:
+    this is the one readiness failure that is **not** a broken wrapper, and with lanes it is the
+    expected state of every lane above the first until somebody logs in. Tearing the child down
+    for it -- which is what `start()` does for every other failure, so the caller can retry
+    cleanly -- would destroy the process you were about to log in to.
+    """
+
+
 class _ChildExited(SupervisorError):
     """Internal: the child died, so the attempt is worth repeating.
 
@@ -379,6 +390,7 @@ class WrapperSupervisor:
         startup_timeout: float = 60.0,
         adopt_existing: bool = True,
         device_info: str | None = None,
+        keep_running_without_account: bool = False,
     ) -> None:
         self._binary = Path(binary)
         self._base_dir = Path(base_dir)
@@ -394,6 +406,14 @@ class WrapperSupervisor:
         #: the flag is absent, which is what lets lane 0 keep the identity an existing
         #: deployment has already registered with Apple. See `hub/wrapper_pool.py`.
         self._device_info = device_info
+        #: Whether `start()` treats "up, but no account" as success and leaves the child
+        #: running. Off by default, because the single-wrapper contract is that a failed start
+        #: leaves no child behind so the page can offer a retry -- and a wrapper that was torn
+        #: down is still loggable, since login runs its own child. With lanes it is the other
+        #: way round: a lane above the first boots with no account *by design*, and the login
+        #: box for it only exists while it is up, so tearing it down removes the only way to
+        #: reach the state it was waiting for.
+        self._keep_running_without_account = keep_running_without_account
 
         self._service: _Child | None = None
         self._login: _Child | None = None
@@ -498,6 +518,18 @@ class WrapperSupervisor:
                 )
                 await asyncio.sleep(self._backoff(attempt))
                 continue
+            except NoAccountLoggedIn:
+                if not self._keep_running_without_account:
+                    await self._shutdown_service()
+                    raise
+                # Left running on purpose. It is healthy, it is answering, and it is exactly
+                # the state somebody logs in from -- see the field's comment. `running` is
+                # true from here on, so the crash watcher owns it and `/status` reports
+                # `no-account`, which is what puts a login box next to this lane.
+                self._stopping = False
+                self._unavailable.clear()
+                self._start_watching()
+                return
             except SupervisorError as not_ready:
                 # Not retried, by the reasoning in the docstring. Torn down rather than
                 # left half-alive, so the caller can retry cleanly.
@@ -1117,19 +1149,17 @@ class WrapperSupervisor:
             # The two cases need different things from the user, so they are worded
             # differently. This one is not "come back in a minute": the wrapper is already
             # serving, and the only thing missing is an account.
-            message = (
+            raise NoAccountLoggedIn(
                 f"no account is logged in on the wrapper at {self._status_url()}: it is "
                 f"up and answering /status, but regions is empty, so it cannot serve a "
                 f"download. Log in and start it again. Nothing needs to be waited for -- "
                 f"the wrapper itself is ready."
             )
-        else:
-            message = (
-                f"the wrapper did not become ready within {self._startup_timeout:.0f}s: "
-                f"{self._status_url()} never returned a usable status envelope (last "
-                f"probe: {last_detail}). Its own output was:\n{self._tail_text(self._service)}"
-            )
-        raise SupervisorError(message)
+        raise SupervisorError(
+            f"the wrapper did not become ready within {self._startup_timeout:.0f}s: "
+            f"{self._status_url()} never returned a usable status envelope (last "
+            f"probe: {last_detail}). Its own output was:\n{self._tail_text(self._service)}"
+        )
 
     async def _raise_if_dead(self) -> None:
         """Turn "the child exited" into a message that says what it printed.
