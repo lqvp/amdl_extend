@@ -35,6 +35,7 @@ import contextlib
 import os
 import signal
 import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -568,24 +569,138 @@ async def _stop_external_wrapper() -> None:
         await proc.wait()
 
 
+def _descendant_pids() -> set[int]:
+    """Every live process descended from this pytest process.
+
+    The whole leak check hangs off this one restriction, and it is a restriction because
+    `stub_` is in the argv of *every* stub launcher, including the ones a concurrently
+    running `pytest tests/test_supervisor.py` started. A scan of all of `/proc` therefore
+    reported another run's launcher as this run's leak, and the reaper then SIGKILLed it:
+    the other run's login child died with `exit code -9`, and both runs went red (10
+    failed/39 passed/14 errors in the one whose log survived) while either one alone was
+    green. Descending from `os.getpid()` keeps a real leak -- a launcher the supervisor did
+    not stop is still our child -- and drops the strangers.
+
+    The ppid is read after the *last* `)` in `/proc/<pid>/stat`, never after the first: the
+    comm field is parenthesised and a process may be named with spaces or parens of its own,
+    which is exactly the case a naive split gets wrong.
+    """
+    children: dict[int, list[int]] = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            stat = Path(f"/proc/{entry}/stat").read_bytes()
+        except OSError:
+            continue
+        try:
+            ppid = int(stat[stat.rindex(b")") + 2 :].split()[1])
+        except (ValueError, IndexError):
+            continue
+        children.setdefault(ppid, []).append(int(entry))
+
+    descendants: set[int] = set()
+    stack = [os.getpid()]
+    while stack:
+        for child in children.get(stack.pop(), ()):
+            if child not in descendants:
+                descendants.add(child)
+                stack.append(child)
+    return descendants
+
+
 def _stub_pids() -> dict[int, str]:
-    """Every live process whose command line mentions a stub launcher.
+    """Stub launchers this pytest session started, by pid.
+
+    Narrowed to our own descendants on purpose; `_descendant_pids` records why. The known
+    limit: a *helper* of a stub (the R7 grandchild) that was reparented when its stub died is
+    no longer anybody's child and is not seen here -- that test kills its own grandchild, and
+    this net is for launchers, which keep a live parent by definition.
 
     Linux-only by construction, and the fallback on any read error is to ignore the pid
     rather than fail the suite: this is a safety net, not the assertion.
     """
     found: dict[int, str] = {}
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
+    for pid in sorted(_descendant_pids()):
         try:
-            with open(f"/proc/{entry}/cmdline", "rb") as handle:
+            with open(f"/proc/{pid}/cmdline", "rb") as handle:
                 cmdline = handle.read().decode("utf-8", "replace")
         except OSError:
             continue
         if "stub_" in cmdline:
-            found[int(entry)] = cmdline
+            found[pid] = cmdline
     return found
+
+
+# Forked *away* from this session: `os.fork` plus the intermediate's exit reparents the child,
+# so it is stub-shaped without being ours. Its argv carries `stub_` in this very source, which
+# is the only thing the leak check looks at.
+_FOREIGN_STUB = """\
+# stub_foreign: a stub-shaped process this pytest session did not start.
+import os, sys, time
+
+if os.fork() == 0:
+    with open(sys.argv[1], "w") as handle:
+        handle.write(str(os.getpid()))
+    time.sleep(60)
+"""
+
+
+async def test_the_leak_check_sees_our_own_stub_and_not_another_runs(tmp_path: Path):
+    """The leak assertion is scoped to this session without going blind.
+
+    Both directions are failures. A whole-machine scan -- what this used to do -- sees the
+    launchers of a concurrently running `pytest tests/test_supervisor.py` and reports them as
+    this run's leak. A scan of pids recorded only where a fixture wraps the launch would
+    instead miss a leak from a code path nothing wrapped, so the scope is the process tree
+    rather than a list the test maintains.
+
+    The foreign process below is deliberately forked away from this session: it is exactly
+    the shape another run's launcher has, argv and all, and it must not be reported. It is
+    killed here and not by the reaper fixture, because the reaper is allowed to kill only its
+    own children -- that restriction is the fix itself.
+    """
+    marker = tmp_path / "foreign.pid"
+    ours = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import time; time.sleep(60)  # stub_of_this_session",
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    spawner = subprocess.Popen(
+        [sys.executable, "-c", _FOREIGN_STUB, str(marker)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    foreign: int | None = None
+    try:
+        # Reaping the intermediate is what makes the fork final: its children are reparented
+        # when it exits, and only then is the child's ancestry reliably "not us".
+        spawner.wait(timeout=10)
+        deadline = time.monotonic() + 5.0
+        while not marker.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert marker.exists(), "the foreign stub never reported its pid"
+        foreign = int(marker.read_text())
+
+        seen = _stub_pids()
+        assert ours.pid in seen, (
+            f"a stub this session started ({ours.pid}) must be visible to the leak check,"
+            " or a real leak is silently ignored"
+        )
+        assert foreign not in seen, (
+            f"pid {foreign} is not this session's child, so reporting it as a leak is the"
+            " cross-contamination that made two simultaneous runs disagree"
+        )
+    finally:
+        for pid in (ours.pid, foreign):
+            if pid is not None:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+        await ours.wait()
 
 
 @pytest.fixture(autouse=True)
@@ -1233,8 +1348,8 @@ async def test_a_login_child_is_not_left_running(fake_launcher_2fa, tmp_path):
     A login child holds the credentials in its argv; leaving it alive past `stop()` would
     leave them readable in `/proc/<pid>/cmdline` indefinitely.
 
-    The check is a *delta* over the whole machine, not an absolute: an unrelated stub from
-    another session on this host would otherwise fail a test that has nothing to do with it.
+    The check is a *delta* over this session's own processes, not an absolute: a stub an
+    earlier test leaked would otherwise fail a test that has nothing to do with it.
     """
     before = set(_stub_pids())
     sup = _supervisor(fake_launcher_2fa, tmp_path)
