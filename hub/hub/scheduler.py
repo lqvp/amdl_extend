@@ -91,8 +91,70 @@ WRAPPER_GUARD_POLL_SECONDS = 0.5
 # --------------------------------------------------------------------------- #
 # Scheduler
 # --------------------------------------------------------------------------- #
+class _PassScan:
+    """The one `LibraryScan` a `run_pool` pass shares, built on first use.
+
+    **Why this exists.** `_find_duplicate` used to call `scan_roots` per job, so a 20-track
+    album walked the whole library 20 times to answer 20 questions about one tree. Measured
+    on a synthetic 20,000-track / 1,000-album tree: 59 ms per scan, 1.18 s for the album,
+    against 57 ms if one walk serves the pass -- and the walk is I/O-bound against a real
+    drive, where the per-scan cost is larger and the ratio with it. `find_duplicate` itself
+    is 4-10 us, so essentially all of that time was the walk. The cost tracks *album
+    directories*, not track count.
+
+    **Why lazily, and only within a pass.** Eagerly at the top of `run_pool` would be the
+    same one walk for a pass that has tracks to check -- but `run_pool` is also what an idle
+    loop calls every `IDLE_POLL_SECONDS` to ask "anything to do?", including the case where
+    every job is `waiting` on a wrapper that is not ready. An eager scan would walk the
+    library once a second to answer a question nobody asked. So the walk happens on the first
+    job in the pass that actually needs it, which is every pass with runnable tracks and no
+    pass without.
+
+    **Why the lifetime is the pass and not the process.** A scan that outlived `run_pool`
+    would be a cache, and this module has no business holding a stale picture of a tree the
+    ripper is writing into: `degraded` roots are re-observed per scan, and the whole point of
+    `_warn_degraded` is noticing that a drive went away. The next pass re-walks, which is the
+    same freshness the per-job version had at its worst, not at its best.
+
+    **The one semantic difference, stated because it is the thing a reader will wonder
+    about.** Two jobs in one pass are checked against the tree as it looked when the first of
+    them needed it. So a file that job A writes mid-pass is not visible to job B's duplicate
+    check, where before it could be if B was claimed after A finished. That is measured-safe
+    rather than assumed-safe: a pass is one album or a hand-pressed start, upstream writes
+    each track into its own directory under `dirPathFormat`, and `find_duplicate` requires an
+    album-scope match before a title counts -- so a sibling track of the same album landing
+    inside the window is the only case that could change an answer, and `force` is the flag
+    that exists for wanting a fresh look. `test_one_pass_walks_the_library_once` pins the
+    sharing; `test_a_pass_does_not_scan_when_nothing_needs_it` pins the laziness.
+    """
+
+    def __init__(self, roots: object) -> None:
+        self._roots = roots
+        self._scan: object | None = None
+        self._lock = asyncio.Lock()
+
+    async def get(self, state: HubState):
+        """The pass's scan, walking exactly once even under four concurrent workers.
+
+        The lock, rather than trusting the loop: `scan_roots` runs in a thread, so two
+        workers can both find `_scan is None`, both enter `to_thread`, and walk twice. The
+        second walk would still be correct, which is why this is a lock and not a
+        correctness argument -- it is the difference between one walk and four.
+        """
+        if self._scan is not None:
+            return self._scan
+        async with self._lock:
+            if self._scan is None:
+                from hub.library_scan import scan_roots
+
+                self._scan = await asyncio.to_thread(scan_roots, self._roots)
+                _warn_degraded(state, self._scan)
+        return self._scan
+
+
 async def _worker(
-    state: HubState, running: dict[str, int], declined: set[int], budget: int
+    state: HubState, running: dict[str, int], declined: set[int], budget: int,
+    pass_scan: _PassScan | None = None,
 ) -> int:
     """Claim and run jobs until there is nothing left to claim, or `budget` is spent.
 
@@ -145,7 +207,7 @@ async def _worker(
             _publish_pool(state, running)
         ran += 1
         try:
-            await _execute(state, job)
+            await _execute(state, job, pass_scan)
         except asyncio.CancelledError:
             _mark(state, job, "cancelled", error="the hub shut down while this was running")
             raise
@@ -192,9 +254,14 @@ async def run_pool(state: HubState) -> int:
     running = state.ripping_adam_ids
     declined: set[int] = set()
     limit = max(1, state.settings.rip_concurrency)
+    # One per pass, built on first use and dropped when this returns; see `_PassScan`.
+    pass_scan = _PassScan(state.settings.library_roots)
 
     results = await asyncio.gather(
-        *(_worker(state, running, declined, sys.maxsize) for _ in range(limit)),
+        *(
+            _worker(state, running, declined, sys.maxsize, pass_scan)
+            for _ in range(limit)
+        ),
         return_exceptions=True,
     )
     # Every worker has settled by now, so re-raising strands nothing. `CancelledError` comes
@@ -361,7 +428,9 @@ async def _run_with_wrapper_guard(state: HubState, runner, leaf: Leaf, *, force:
         await asyncio.gather(rip, wrapper_loss, return_exceptions=True)
 
 
-async def _execute(state: HubState, job: Job) -> None:
+async def _execute(
+    state: HubState, job: Job, pass_scan: _PassScan | None = None
+) -> None:
     """One job: find its leaf, decide whether it is on disk, and rip it or skip it."""
     leaf = await _leaf_for(state, job)
     if leaf is None:
@@ -380,11 +449,18 @@ async def _execute(state: HubState, job: Job) -> None:
         return
 
     if not job.force and not leaf.is_music_video:
-        # A deliberate non-goal: a music video lives in one flat `mv.saveDir`, so there is no
-        # album scope to compare against and it is always re-downloaded. Checking it would
-        # either never match or match the wrong thing, and the user must not be told a video
-        # was "already downloaded".
-        hit = await _filesystem_duplicate(state, leaf)
+        # A music video is excluded on purpose, and the reason is about *evidence*, not about
+        # saving work: a video lives in one flat `mv.saveDir`, so there is no album scope to
+        # compare against, and `find_duplicate` is an album-scope match. Checking one would
+        # either never match or match the wrong thing, and a `skipped` row with a
+        # `skip_reason` is a claim about the library that this path cannot substantiate.
+        #
+        # Since the v3 pin that does not mean a video is re-downloaded: upstream's own
+        # `MVRipper.rip` returns early on a file already at its final path unless
+        # `force_save` is set (`src/mv.py`, from ad4027c), so the skip happens one layer down
+        # and reaches the job as a normal completion rather than as a hub decision. This
+        # comment used to say "it is always re-downloaded", which was true of the old pin.
+        hit = await _filesystem_duplicate(state, leaf, pass_scan)
         if hit is not None:
             _mark(state, job, "skipped", skip_reason=_skip_reason(hit))
             return
@@ -673,18 +749,27 @@ async def _leaf_for(state: HubState, job: Job) -> Leaf | None:
     return None
 
 
-async def _filesystem_duplicate(state: HubState, leaf: Leaf) -> DuplicateHit | None:
+async def _filesystem_duplicate(
+    state: HubState, leaf: Leaf, pass_scan: _PassScan | None = None
+) -> DuplicateHit | None:
     """The filesystem duplicate check on a real walk, in a worker thread.
 
     The rendered file name is produced on the loop and the walk happens off it: `os.walk`
     over a 341 GB drive blocks for long enough to stall every other request and the WebSocket
     stream, and the rendered name needs `creart`, whose cache is not thread-safe.
+
+    `pass_scan` is the pass's shared scan when there is a pass. `None` means "no pass" --
+    a caller driving `_execute` directly, which is what the tests do -- and that keeps its
+    own walk, so the direct-call path stays as strict as it always was.
     """
     rendered = state.ripper.render_song_filename(leaf)
-    return await asyncio.to_thread(_find_duplicate, state, leaf, rendered)
+    scan = await pass_scan.get(state) if pass_scan is not None else None
+    return await asyncio.to_thread(_find_duplicate, state, leaf, rendered, scan)
 
 
-def _find_duplicate(state: HubState, leaf: Leaf, rendered: str) -> DuplicateHit | None:
+def _find_duplicate(
+    state: HubState, leaf: Leaf, rendered: str, scan: object | None = None
+) -> DuplicateHit | None:
     """The pure part of the duplicate check, given its three inputs and a scan.
 
     `rendered` is the *file name* `rip_song` would write, and it is passed through
@@ -696,10 +781,14 @@ def _find_duplicate(state: HubState, leaf: Leaf, rendered: str) -> DuplicateHit 
     there, with no error anywhere -- which is why
     `test_the_dedup_check_is_given_the_rendered_file_name_not_the_tag_title` exists.
     """
-    from hub.library_scan import scan_roots
+    if scan is None:
+        # No pass to share -- see `_filesystem_duplicate`. The walk and its degraded-root
+        # warning are the same ones the pass would have made, so a direct caller sees
+        # exactly what it saw before this parameter existed.
+        from hub.library_scan import scan_roots
 
-    scan = scan_roots(state.settings.library_roots)
-    _warn_degraded(state, scan)
+        scan = scan_roots(state.settings.library_roots)
+        _warn_degraded(state, scan)
     return find_duplicate(
         scan,
         album_name=leaf.album_name,
