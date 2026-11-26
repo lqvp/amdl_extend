@@ -48,6 +48,8 @@ from hub.api import TEMPLATES_DIR, GuardedStatic
 from hub.app import create_app
 from hub.config import load_settings
 from hub.jobs import Leaf, Progress
+from hub.library_scan import _display_label, scan_roots
+from hub.normalize import normalize
 from hub.ripper_host import RipperHostError
 from hub.scheduler import Scheduler, run_pool
 
@@ -1658,6 +1660,121 @@ async def test_duplicate_report_is_read_only_and_names_all_candidate_directories
     assert {item["path"] for item in candidate["directories"]} == {str(first), str(second)}
     assert "do not " in body["warning"]
     assert first_track.exists() and second_track.exists()
+
+
+async def test_duplicate_report_names_each_key_after_one_normalisation(authed, library):
+    """The printed name for a key is the `Path.stem` of the file that produced it, taken
+    from the *single* `normalize` call the scan already made.
+
+    **`normalize` is not idempotent**, and the reason is the track-prefix strip: it runs
+    on its own output just as happily the second time, whenever a title itself starts with
+    a number. `1-01 1 a.m. (feat. X).m4a` keys to `1 a.m. (feat. x)`; normalising *that*
+    gives `a.m. (feat. x)`.
+
+    So a report that recovered the labels by normalising the raw names again would key
+    them to strings `track_keys` does not contain, miss every lookup, and print the
+    normalized key where a filename belongs -- a silent wrong answer, not an error. This
+    test pins the printable names and, second, that a second application really does move
+    the key: without the second half it would also pass on a tree where it proves nothing.
+    """
+    first = library / "Artist One" / "Echoes"
+    second = library / "Artist Two" / "Echoes"
+    first.mkdir(parents=True)
+    second.mkdir(parents=True)
+    # One key, two spellings: case and container differ, nothing else. Both are names a
+    # double normalisation moves.
+    left = "1-01 1 a.m. (feat. X).m4a"
+    right = "1-01 1 A.M. (FEAT. X).flac"
+    # Full-width title on one side, ASCII on the other: same key, and the label must keep
+    # the full-width spelling, because a label is the raw stem and never the folded key.
+    wide = "２ ＡＢＣ Ｔｉｔｌｅ.m4a"
+    plain = "2 abc title.flac"
+    for directory, name in ((first, left), (second, right), (first, wide), (second, plain)):
+        (directory / name).write_bytes(b"")
+
+    key = normalize(left)
+    assert key == normalize(right) == "1 a.m. (feat. x)"
+    assert normalize(key) != key, "premise: a second normalisation moves this key"
+    assert normalize(wide) == normalize(plain) == "abc title"
+
+    response = await authed.get("/api/library/duplicates")
+    assert response.status_code == 200
+    by_key = {item["normalized_track"]: item for item in response.json()["candidates"]}
+    assert sorted(by_key) == ["1 a.m. (feat. x)", "abc title"]
+
+    # `directories` is ordered by path, so `first` comes before `second`; each row names
+    # its *own* file, which is the part a second normalisation pass would get wrong.
+    moved = by_key["1 a.m. (feat. x)"]
+    assert [(row["path"], row["track_name"]) for row in moved["directories"]] == [
+        (str(first), Path(left).stem),
+        (str(second), Path(right).stem),
+    ]
+    assert moved["track_name"] == sorted([Path(left).stem, Path(right).stem])[0]
+    assert all(row["track_name"] != moved["normalized_track"] for row in moved["directories"])
+
+    folded = by_key["abc title"]
+    assert [(row["path"], row["track_name"]) for row in folded["directories"]] == [
+        (str(first), "２ ＡＢＣ Ｔｉｔｌｅ"),
+        (str(second), "2 abc title"),
+    ]
+    # The image of the second normalisation, which must appear nowhere a name does.
+    assert normalize(moved["normalized_track"]) not in {
+        row["track_name"] for row in moved["directories"]
+    }
+
+
+def test_album_scope_carries_one_label_per_key_from_a_single_normalisation(tmp_path):
+    """`AlbumDir.track_display` pairs each key with the label of the file that produced it.
+
+    That correspondence is now the whole contract between `library_scan` and the duplicate
+    report -- the report normalises nothing -- so it is pinned here at the scan, where the
+    pairing is made, rather than only through the endpoint's output.
+
+    The label is `Path(filename).stem`, which `_display_label` spells as the `rpartition`
+    it reduces to for a name `is_audio_file` accepted. That equivalence is what the last
+    assertion block checks, on the awkward names rather than the easy ones: the claim is
+    that the final dot is an extension *because* `is_audio_file` said so.
+    """
+    root = tmp_path / "lib"
+    album = root / "Artist" / "Album"
+    album.mkdir(parents=True)
+    names = [
+        "1-01 1 a.m. (feat. X).m4a",  # a double normalisation moves the key
+        "1-01 1 A.M. (FEAT. X).flac",  # ... and this one shares the moved key
+        "２ ＡＢＣ Ｔｉｔｌｅ.m4a",
+        "Song. Pt. 2.m4a",
+        "13. ...to mo da ti _.m4a",
+        "01. Artist - Title.m4a",
+        "Ａ．ｍ４ａ.m4a",
+        "x.M4A",
+        "01. !!!.m4a",  # keys to "" -- an unusable title, findable and label-less
+    ]
+    for name in names:
+        (album / name).write_bytes(b"")
+    (album / "interrupted.part").write_bytes(b"")
+
+    (scope,) = scan_roots(root).albums
+    assert scope.track_names == tuple(sorted(names))
+
+    expected: dict[str, set[str]] = {}
+    for name in names:
+        key = normalize(name)
+        assert _display_label(name) == Path(name).stem, name
+        if key:
+            expected.setdefault(key, set()).add(Path(name).stem)
+
+    assert {key: set(labels) for key, labels in scope.track_display.items()} == expected
+    assert set(scope.track_display) <= scope.track_keys
+    assert scope.track_keys == frozenset(normalize(name) for name in names)
+    # Two files, one key, both labels kept: the report shows one of them and only a sort
+    # may decide which, never `os.walk`'s order.
+    assert scope.track_display["1 a.m. (feat. x)"] == {
+        Path("1-01 1 a.m. (feat. X).m4a").stem,
+        Path("1-01 1 A.M. (FEAT. X).flac").stem,
+    }
+    # The empty key is still a key -- `find_duplicate` must be able to find it and refuse
+    # to skip on it -- and it carries no label, exactly as the report's own map did.
+    assert "" not in scope.track_display
 
 
 async def test_queue_api_window_keeps_active_rows_and_pages_terminal_history(authed, running):

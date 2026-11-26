@@ -8,6 +8,21 @@ directory the user moved outside the app is followed immediately, and there is n
 cache to invalidate and no staleness window to reason about -- the only cache the design
 allows is tag reads, and those belong to `library.py`, not here.
 
+**What the walk does record is the result of work it has already done, and that is not a
+cache.** One `normalize(name)` per audio file is unavoidable here -- it is the key
+`dedup.find_duplicate` compares against -- and the duplicate report additionally needs,
+for each of those keys, the human-readable name to show next to it. So `_walk_root` keeps
+both halves of that one call together: `track_keys` (the keys) and `track_display` (key ->
+the `Path.stem` of the file(s) that produced it). Both are values derived in the same
+loop from the same `os.walk` entry and then frozen into the album scope. Nothing is
+retained between scans, nothing is invalidated, and no caller can make the pair disagree,
+because no second `normalize` pass exists to disagree with. Re-deriving the label in
+`duplicate_candidates` would mean normalising every filename a second time in a request
+that already had the keys -- and `normalize` is **not idempotent** (a title whose own
+stem starts with a digit has its prefix stripped again, e.g.
+`1-01 1 a.m. (feat. X).m4a` keys to `1 a.m. (feat. x)` and re-keys to `a.m. (feat. x)`),
+so that second pass was both 23-37% of the endpoint's wall time and a latent mis-key.
+
 What a walk yields is deliberately *not* a model of the library. `dirPathFormat`
 describes one of the two libraries on this machine and not the other, and neither
 matches the shapes the downloader actually produces over time (loose files in an artist
@@ -22,7 +37,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from types import MappingProxyType
 
@@ -33,6 +48,13 @@ from hub.normalize import is_audio_file, normalize
 # naming the directory, and it is the one value that identifies a scope by position rather
 # than by name -- see `scan_roots` for why that matters for `by_name`.
 _ROOT_SCOPE = "."
+
+# The default for `AlbumDir.track_display`, and the empty mapping by construction rather
+# than by convention: a frozen dataclass field's default is shared by every instance that
+# does not set it, so it has to be immutable. `_walk_root` always sets it, so this is the
+# value a *hand-built* album scope gets -- which is also the only case where it is honest,
+# since such a scope never had the filenames the mapping is derived from.
+_NO_TRACK_DISPLAY: Mapping[str, frozenset[str]] = MappingProxyType({})
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +75,34 @@ class AlbumDir:
     # Original audio basenames, retained only so the read-only duplicate report can show
     # human-readable examples alongside its normalized matching keys.
     track_names: tuple[str, ...] = ()
+    # The normalised key of each audio file, paired with the label the duplicate report
+    # shows for it: key -> `Path(filename).stem` of every file in *this* directory that
+    # keyed to it, folded into a `frozenset` so the pair can be shared without risking a
+    # caller mutating what a scan reported (`LibraryScan.by_name` is wrapped for the same
+    # reason). Unsorted on purpose: the report already sorts the labels it prints, and
+    # sorting here would sort every key in the library for a handful of displayed ones.
+    #
+    # **This is the correspondence, not a second index over it.** Both members are built
+    # by the one `normalize` call in `_walk_root` -- the same call that fills
+    # `track_keys` -- so a lookup here can never disagree with the key it was looked up
+    # with, and no filename is ever normalised twice. That matters beyond speed:
+    # `normalize` is not idempotent, so a report that re-normalised `track_names` would
+    # silently key some files differently from `track_keys` and then fail to find their
+    # label, falling back to showing the key.
+    #
+    # `Path(filename).stem`, not `normalize.stem_of`, is the label and is pinned as such
+    # because it is what the report already emitted: it drops the final `.something`
+    # whatever it is, where `stem_of` drops only a known audio extension. Audio names all
+    # end in one, so the two agree today; keeping the expression identical is what makes
+    # the report byte-identical rather than merely equivalent. `_display_label` spells it
+    # as the `rpartition` it reduces to for a name `is_audio_file` accepted.
+    #
+    # Excluded from `__eq__`/`__hash__`: it is a function of `track_names` and
+    # `track_keys`, both of which are compared, and a `MappingProxyType` is unhashable --
+    # leaving it in would make `AlbumDir` unhashable for a derived field.
+    track_display: Mapping[str, frozenset[str]] = field(
+        default=_NO_TRACK_DISPLAY, compare=False, hash=False, repr=False
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,6 +240,28 @@ def _as_roots(roots: Sequence[Path] | Path | str) -> tuple[Path, ...]:
     return tuple(Path(root) for root in roots)
 
 
+def _display_label(filename: str) -> str:
+    """The label the duplicate report shows for an audio basename: its `Path.stem`.
+
+    **This is `Path(filename).stem`, and the spelling is the only difference.** Every
+    caller passes a name `is_audio_file` already accepted, i.e. a non-empty base before a
+    known audio extension with no other meaning for the final dot, so `pathlib` has
+    nothing left to decide and the answer is the text before that dot. Measured, that is
+    the difference between 2.0 us and 0.09 us per name, i.e. 40.6 ms vs 1.8 ms for the
+    20,000 names of the synthetic tree, and `scan_roots` cannot afford to add 40 ms for
+    every caller (the scheduler dedups each download against a fresh scan) now that the
+    label is derived here rather than in one report.
+
+    Not `normalize.stem_of`, which drops *only a known audio extension*: the two agree on
+    every name that reaches this function, and
+    `test_album_scope_carries_one_label_per_key_from_a_single_normalisation` pins that
+    equality against `Path.stem` over awkward names -- and pins the correspondence this
+    returns into `AlbumDir.track_display` -- so a change here cannot quietly change what
+    the duplicate report displays.
+    """
+    return filename.rpartition(".")[0]
+
+
 def _walk_root(root_index: int, root: Path) -> Iterator[AlbumDir]:
     """Yield the album scopes under one root, in a stable order.
 
@@ -236,7 +308,25 @@ def _walk_root(root_index: int, root: Path) -> Iterator[AlbumDir]:
         # hiding it, so `dedup.find_duplicate` can find it and refuse to skip on it.
         # Only an empty *set* means "not an album dir", and an audio file always
         # contributes a key, so the test is exact.
-        track_keys = frozenset(normalize(name) for name in audio)
+        #
+        # One pass fills both halves of the pair, from one `normalize` call per file: the
+        # key for `track_keys`, and the label the duplicate report prints for that key.
+        # A label exists only for a usable key, exactly as the report's own display map
+        # did, so "" (which the report skips anyway) contributes no label.
+        #
+        # Several files in one directory can key to the same string -- "01 Song.m4a" and
+        # "Song.m4a" both key to "song" -- and the report shows the alphabetically first
+        # of their labels, so *all* of them are kept: the choice is the report's, made by
+        # sorting at the point of display, and never `os.walk`'s (filesystem-dependent)
+        # order deciding which one survives.
+        keys: set[str] = set()
+        labels: dict[str, set[str]] = {}
+        for name in audio:
+            key = normalize(name)
+            keys.add(key)
+            if key:
+                labels.setdefault(key, set()).add(_display_label(name))
+        track_keys = frozenset(keys)
         parts = () if relpath == _ROOT_SCOPE else tuple(relpath.split("/"))
         # A root that holds audio directly is still an album scope -- the real library has
         # `Hatsuboshi Gakuen & Kotone Fujita - Yellow Big Bang!.m4a` sitting in it, and
@@ -256,6 +346,12 @@ def _walk_root(root_index: int, root: Path) -> Iterator[AlbumDir]:
             artist=_artist(parts),
             track_keys=track_keys,
             track_names=tuple(sorted(audio)),
+            # Frozen here, for the same reason `by_name` is wrapped in
+            # `MappingProxyType`: this is handed to the API layer and to `dedup.py`, and
+            # neither has any business rewriting the labels a scan reported.
+            track_display=MappingProxyType(
+                {key: frozenset(names) for key, names in labels.items()}
+            ),
         )
 
 

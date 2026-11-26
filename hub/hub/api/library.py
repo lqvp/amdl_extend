@@ -10,13 +10,11 @@ same. The artist is the parent directory's name, following `library_scan._artist
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 
 from fastapi import Query, Request
 
 from hub.api import guarded
 from hub.library_scan import LibraryScan, album_key, scan_roots
-from hub.normalize import normalize
 
 router = guarded()
 
@@ -112,6 +110,21 @@ def duplicate_candidates(scan: LibraryScan) -> list[dict]:
     This is a *candidate* report, not a destructive or definitive deduplication decision:
     two different releases can share both names. Every hit carries all paths so a person
     can adjudicate it. Empty normalized keys are ignored because they carry no identity.
+
+    **No filename is normalized here, and that is a correctness property rather than only
+    an optimization.** `scan_roots` already holds one key per audio file, so
+    `AlbumDir.track_display` carries the label for each of those keys from the same
+    `normalize` call that produced it -- and `normalize` is *not* idempotent, so a second
+    pass over `track_names` here would derive a key that can differ from `track_keys`
+    (`1-01 1 a.m. (feat. X).m4a` keys to `1 a.m. (feat. x)`; a second application reaches
+    `a.m. (feat. x)`). Every such mismatch used to fall through to the key-as-label
+    fallback below and print the normalized key where a filename belonged. So the lookup
+    is now the only step, and the report's names come from the same normalisation the
+    matching used.
+
+    The `(title_key,)` fallback is not dead weight: an album scope built by hand rather
+    than by `scan_roots` has no labels to offer, and the pre-change code behaved the same
+    way for it (`track_names` empty -> display map empty -> the key was shown).
     """
     groups: dict[tuple[str, str], dict[str, dict]] = {}
     for album in scan.albums:
@@ -119,11 +132,6 @@ def duplicate_candidates(scan: LibraryScan) -> list[dict]:
         if not album_name_key:
             continue
         path = str(scan.roots[album.root_index] / album.relpath)
-        display_by_key: dict[str, set[str]] = {}
-        for filename in album.track_names:
-            key = normalize(filename)
-            if key:
-                display_by_key.setdefault(key, set()).add(Path(filename).stem)
         for title_key in album.track_keys:
             if not title_key:
                 continue
@@ -136,7 +144,9 @@ def duplicate_candidates(scan: LibraryScan) -> list[dict]:
                     "track_names": set(),
                 },
             )
-            existing["track_names"].update(display_by_key.get(title_key, {title_key}))
+            existing["track_names"].update(
+                album.track_display.get(title_key, (title_key,))
+            )
 
     candidates = []
     for (album_name_key, title_key), directories in groups.items():
