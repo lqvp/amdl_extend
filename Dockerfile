@@ -22,10 +22,11 @@ ARG AMD_DOWNLOAD_ROOT=/library
 # written that way is not a pin: upstream can add an object that makes it ambiguous, and
 # `git checkout` then refuses. Full hashes are also checkable, which the abbreviations were
 # not -- `git rev-parse` in a clone of the same repo either produces this value or it does
-# not. `wrapper`'s `rootfs/` is 101 tracked .so files, so a re-pin changes the payload, and a
+# not. `wrapper`'s `rootfs/` is 101 tracked files -- 98 `.so` plus `linker64`, `tzdata` and a
+# `.gitkeep` -- so a re-pin changes the payload, and a
 # pin that is worth arguing about deserves to be unambiguous.
 ARG VENDOR_URL=https://github.com/WorldObservationLog/AppleMusicDecrypt
-ARG VENDOR_COMMIT=8b609df027facb824f0f16f0fd42c2354b1cfce3
+ARG VENDOR_COMMIT=e1fc954b1dcbe300e2f731e8dc42899d050f22e2
 ARG WRAPPER_URL=https://github.com/itouakirai/wrapper
 ARG WRAPPER_COMMIT=c61dea9a09627300818a026879565a213be54b73
 #
@@ -56,7 +57,8 @@ ARG WRAPPER_COMMIT=c61dea9a09627300818a026879565a213be54b73
 # fetches two git repositories is not an obstacle. What that arrangement actually bought was a
 # binary nobody could rebuild: `wrapper/wrapper-lite-rootless` and
 # `rootfs/system/bin/lite` are both gitignored upstream build outputs, `wrapper/rootfs/` is
-# 101 tracked .so files plus exactly one compiled binary, and a fresh clone therefore had no
+# 101 tracked files -- 98 `.so` plus `system/bin/linker64`, `tzdata` and a `.gitkeep`, with the
+# payload (`lite`) itself a gitignored build output -- and a fresh clone therefore had no
 # way to produce the image. `test_the_wrapper_artifacts_are_gitignored_so_a_fresh_clone_cannot_build`
 # recorded that as intentional, which made it deliberate rather than accidental.
 #
@@ -302,7 +304,7 @@ RUN set -eu; \
     #
     # **Deliberately not asserted: `rootfs/proc` and `rootfs/dev`.** This block used to
     # require both, and it passed where it was written while failing in every clone since.
-    # `wrapper/.gitignore:91` ignores `rootfs/` as a whole -- the 101 tracked files are
+    # `wrapper/.gitignore:91` ignores `rootfs/` as a whole -- the 101 tracked files (98 `.so` plus
     # `git add -f` exceptions -- and git cannot carry an empty directory at all, so `proc/`
     # (empty) and `dev/` (holding one 0-byte `urandom`) are not in a checkout. What the
     # author's tree did hold was evidence that the launcher had already run there: the

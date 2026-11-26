@@ -4,11 +4,25 @@ Workspace notes for agents. General engineering rules come from the global
 `~/.config/opencode/AGENTS.md` and still apply. This file records repo-specific
 facts that are hard to infer from the code.
 
+## A discarded Go port, so nobody revives it by accident
+
+`origin/arena/01a0e5ba-amdl-extend` holds 13 commits that port `hub/` to Go (34 `.go` files,
+last touched 2026-09-28, 36 commits behind this branch). **It is abandoned, not pending** —
+the Python hub is the hub. Nothing on the current branch depends on it, `git ls-files '*.go'`
+is empty here, and `main`/`master` never carried it.
+
+This paragraph exists because the branch is the single largest undocumented thing in the
+repository: a reader who finds it in `git branch -r` has no way to tell "work in progress I
+should build on" from "a dead end". The remote branch has deliberately **not** been deleted —
+deleting it is a one-way, published operation — so the record is here instead. If you are
+reading this because you want to finish the port, that is a new decision and it needs one:
+the commits are evidence about *what* a Go port would have to reproduce, not a head start.
+
 ## Layout: this repo, plus two upstream trees the build clones
 
 | Upstream | Pin — the `ARG` in the `Dockerfile`, full 40-char SHA |
 |---|---|
-| `WorldObservationLog/AppleMusicDecrypt` | `VENDOR_COMMIT=8b609df027facb824f0f16f0fd42c2354b1cfce3` |
+| `WorldObservationLog/AppleMusicDecrypt` | `VENDOR_COMMIT=e1fc954b1dcbe300e2f731e8dc42899d050f22e2` |
 | `itouakirai/wrapper` | `WRAPPER_COMMIT=c61dea9a09627300818a026879565a213be54b73` |
 
 **Neither tree is in this repository.** No `.gitmodules`, no gitlink, no
@@ -21,8 +35,8 @@ build the image, and `.gitignore` and `.dockerignore` both exclude
 enter the build context. (Docker reads only `.dockerignore` — upstream trees' own
 `.gitignore`s do not apply to the build context.)
 
-Moving a pin is still deliberate: `wrapper`'s `rootfs/` is 101 tracked `.so`
-files, so a re-pin changes the payload.
+Moving a pin is still deliberate: `wrapper`'s `rootfs/` is 101 tracked files, 98 of them
+`.so` (the rest are `.gitkeep`, `linker64` and `tzdata`), so a re-pin changes the payload.
 
 ## The vendor tree: where it is, and what is CWD-relative
 
@@ -78,8 +92,12 @@ Run tests: `cd hub && uv run pytest -v`
 - **DI is `creart`.** Creators are registered in `main.py` in strict dependency
   order. Adding a singleton means adding an `AbstractCreator` subclass *and* an
   `add_creator` call there.
-- **TUI is prompt_toolkit**, not Textual. Never call `os._exit` — use
-  `app.exit()` (TUI) or `_LegacyExit` (legacy REPL).
+- **TUI is Textual**, and `prompt_toolkit` is no longer a runtime import anywhere
+  (`src/tui/legacy.py` mentions it only in its history comment). It became Textual at
+  the v3 pin, which is also why `textual` and `rich` are in `hub/pyproject.toml`.
+  Never call `os._exit` — use `app.exit()` (TUI) or `_LegacyExit` (legacy REPL);
+  upstream's own `cmd.py::handle_exit` states the same reason (it skips the terminal
+  restore the alternate screen needs).
 - **Two decryption paths:** FairPlay (`temari` Rust cdylib) for most content,
   Widevine (`src/legacy/` + pywidevine) for `aac-legacy` and music videos.
 - **Container handling is hand-written** (`src/mp4.py`, `src/mux.py`,
@@ -108,31 +126,48 @@ copy that the build ignores, so an edit made there cannot reach the image and
 cp .env.example .env && $EDITOR .env        # AMD_PASSWORD is required
 docker compose up -d --build
 docker compose logs -f amd-hub
-cd hub && uv run pytest -v                   # 765 tests
+cd hub && uv run pytest -v                   # ~775 tests; `--collect-only -q` counts
 ```
 
 ### Verifying changes
 
-- Tests: `cd hub && uv run pytest` (~50 s). CI runs exactly
-  `uv run --locked pytest -q` from `hub/` on Python 3.13 (`.github/workflows/test.yml`);
-  under Python 3.12 one supervisor test wedges forever in `asyncio.Server.close()`,
-  so never run the suite with the host interpreter.
+- Tests: `cd hub && uv run pytest` (~75 s with the vendor tree in place; slower
+  without it, because failing tests still pay their timeouts). CI runs exactly
+  `uv run --locked pytest -q` from `hub/` on Python 3.13 (`.github/workflows/test.yml`).
+  Run it through `uv` and never with the host interpreter: 3.13 is the only version the
+  suite is written and run against, and the image is `python:3.13-slim`, so a green run
+  on anything else would be green on something the image does not ship. A 3.12 hang in
+  `asyncio.Server.close()` was recorded here for a long time and does **not** reproduce
+  today (`uv run --locked --python 3.12 pytest -q` completes in ~105 s, with 133
+  failures from the version gap). `hub/pyproject.toml` therefore says
+  `requires-python = ">=3.13"` and ruff targets `py313`; the old `>=3.11` promised
+  interpreters the suite had never been run on.
 - On a **fresh clone** the suite first needs the vendor tree: clone
   `AppleMusicDecrypt` at the Dockerfile's `VENDOR_COMMIT` and copy
-  `config.example.toml` → `config.toml` (CI does both). Without it ~74 tests fail.
+  `config.example.toml` → `config.toml` (CI does both). Without it 73 tests fail and
+  125 skip (measured against the current pin).
 - Any `docker compose` subcommand on a fresh checkout fails on the `:?` guards by
   design — compose interpolates the whole file before anything else. Copy `.env` first.
 - `hub/deploy/` holds the deployment's probes: `build_gate.py` runs as the image's
   last build step; `acceptance_check.py` checks library claims against the real
   mounted tree (copy it in with `docker compose cp`, not `docker cp`);
   `mutation_check.py` mutates Dockerfile/compose/.dockerignore to prove each
-  invariant can actually fail — run it after changing any deployment assertion;
+  invariant can actually fail — run it after changing any deployment assertion. It rewrites
+  tracked files in place and so refuses to start on a dirty tree: commit or stash first, or
+  run it in a throwaway copy. `--check-patterns` is the 5-second half — it reports which
+  mutations no longer match anything (a *stale* pattern is a broken check, not a caught
+  mutation, and it is reported as its own category rather than as a survivor) without
+  running pytest; start there after touching `scheduler.py`, `api/library.py`,
+  `library.html`, `Dockerfile`, `compose.yaml` or `.dockerignore`, since those are what the
+  patterns point at;
   `oversubscribe_check.py` re-runs a timing-sensitive test under 2× CPU (one
   supervisor test passed 25/25 isolated and failed 20/20 oversubscribed, so a lone
   pass on those is not evidence).
 - ruff is configured in `hub/pyproject.toml` (`F821` is the rule that matters —
   an undefined-name `NameError` shipped once because a "ruff clean" didn't cover
-  `ripper_host.py`; `E501` is deliberately off). It is not a CI gate.
+  `ripper_host.py`; `E501` is deliberately off). It **is** a CI gate:
+  `.github/workflows/test.yml` runs `uv run --locked ruff check .` from `hub/` before
+  pytest.
 
 ### Key invariants
 

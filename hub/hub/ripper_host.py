@@ -742,22 +742,30 @@ class RipperHost:
         this direction fails immediately and visibly on the first `/webplayback`
         call, which is an acceptable report of a caller's mistake.
 
-        **`force` is accepted and ignored, and that is upstream's doing, not an
-        oversight here.** `MVRipper.rip` is `async def rip(self, url, flags=None)`
-        (`src/mv.py:89`) and the body never reads `flags` -- `grep -n flags
-        src/mv.py` returns that one signature line. The music-video path has no
-        "already on disk" check to override: `rip_song` consults
-        `check_song_exists` under `if not flags.force_save`, whereas
-        `MVRipper.rip` goes straight from the manifest to the HLS fetch, so it
-        re-downloads unconditionally and `force_save=False` cannot make it skip.
+        **`force` reaches upstream as `Flags.force_save`, and upstream now honours it.**
 
-        The parameter is kept rather than dropped because upstream's own `MVRipper.rip`
-        signature is not ours to change and the callers are written against it. A caller
-        must therefore **not** rely on `force=False` to avoid a music-video re-download --
-        there
-        is no "don't re-download" behaviour to ask for on this path.
-        `test_run_music_video_ignores_force` pins that, against upstream's own
-        signature, so the two `force` behaviours cannot drift together.
+        That is a change at the v3 pin and it inverts what this docstring used to say.
+        Up to 8b609df, `MVRipper.rip` never read `flags`: the music-video path had no
+        "already on disk" check to override, so it re-downloaded unconditionally and
+        `force_save=False` could not make it skip -- which is why `scheduler._execute` was
+        documented as deliberately *not* running a duplicate check for music videos (`a music
+        video lives in one flat mv.saveDir`, so there is no album scope to compare against).
+        From ad4027c, `src/mv.py` carries `if not force_save and final_path.exists():
+        logger.already_exist(); ... return`, so upstream itself now skips a video that is
+        already at its final path, and `force=True` is what makes it fetch again.
+
+        So the two halves no longer disagree: the hub still performs no filesystem dedup for
+        a music video -- a `skipped` row with a `skip_reason` would be a claim about the
+        library that this path cannot substantiate -- and upstream instead reports the
+        existing file through its own `already_exist` status, which reaches the job as a
+        normal completion. The consequence worth knowing: a re-queued video that is already
+        on disk is no longer re-downloaded unless the job is submitted with `force`.
+
+        The parameter is passed through rather than defaulted here because upstream's
+        `MVRipper.rip` signature is not ours to change and the callers are written against
+        it. `test_both_paths_honour_force_upstream_and_the_hub_dedups_only_one` reads
+        upstream's own source for both rippers, so a release that moves either behaviour
+        again fails a test instead of silently changing what a download does.
         """
         self._require_ripper()
 
@@ -770,9 +778,9 @@ class RipperHost:
                     url=leaf.url, storefront=leaf.storefront, id=leaf.adam_id,
                     type=URLType.MusicVideo,
                 )
-                # `Flags` is built and passed so the call matches upstream's
-                # signature and so a release that starts reading it needs no
-                # change here. Today it is inert; see above.
+                # `Flags` is built and passed because upstream reads it: `MVRipper.rip`
+                # skips a video already at its final path unless `force_save` is set.
+                # See the docstring -- this comment said "inert" until the v3 pin.
                 async with self._with_progress(leaf, lambda: self._mv_ripper.rip(
                     url, Flags(force_save=force, language=leaf.language)
                 )):

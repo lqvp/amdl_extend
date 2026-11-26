@@ -993,19 +993,20 @@ async def test_run_music_video_wraps_an_upstream_failure(ripping_host):
         )
 
 
-async def test_run_music_video_ignores_force(ripping_host):
-    """`force` is inert on the music-video path, and that is upstream's doing.
+async def test_run_music_video_passes_force_through_as_a_flag(ripping_host):
+    """The seam hands `force` over on the music-video path; upstream decides what it means.
 
-    `MVRipper.rip` is `async def rip(self, url, flags=None)` (`src/mv.py:89`) and
-    its body never reads `flags`. So the seam builds a `Flags` and hands it over
-    and it does nothing -- a caller that honours `force` would report a
-    re-download that upstream always performs anyway, and, worse, one that
-    `force=False` "avoided" would have been re-downloaded regardless.
+    This test used to be called `..._ignores_force` and to say that `MVRipper.rip` never
+    reads `flags`. Upstream made that false at the v3 pin (`ad4027c`): `rip` now reads
+    `force_save` and returns early on a video already at its final path. What did not change
+    is this side's contract, which is all this test asserts -- the call is
+    `MVRipper.rip(url, flags)` with `flags` optional, and the flag is passed positionally
+    through the seam rather than dropped or defaulted here.
 
-    Two assertions, because the failure this guards is a *silent divergence*:
-    the seam still passes the flag (so an upstream release that starts honouring
-    it needs no change here), and the pin is checked against upstream's own
-    signature rather than against a comment in this file.
+    The signature assertions are the tripwire, and they are deliberately about upstream's
+    own object rather than about a comment in this file: a `flags` that becomes required, or
+    a `rip` that stops accepting one, changes how a caller has to invoke it and must not be
+    discovered by a queued music video failing.
     """
     import inspect
 
@@ -1013,8 +1014,9 @@ async def test_run_music_video_ignores_force(ripping_host):
 
     signature = inspect.signature(MVRipper.rip)
     assert "flags" in signature.parameters, (
-        "upstream MVRipper.rip no longer takes a flags argument; the seam's "
-        "docstring claiming it is ignored, and this test, are both now wrong"
+        "upstream MVRipper.rip no longer takes a flags argument, so the seam cannot "
+        "pass force through; re-read src/mv.py and decide whether force is now dropped "
+        "for music videos or reaches upstream another way"
     )
     assert signature.parameters["flags"].default is None, (
         "upstream MVRipper.rip now requires flags; re-read src/mv.py and decide "
@@ -1029,12 +1031,28 @@ async def test_run_music_video_ignores_force(ripping_host):
     assert ripping_host._mv_ripper.calls[0][2].force_save is True
 
 
-async def test_song_force_is_honoured_upstream_but_music_video_force_is_not(ripping_host):
-    """The one-line contrast, so the two `force` behaviours cannot drift together.
+async def test_both_paths_honour_force_upstream_and_the_hub_dedups_only_one(ripping_host):
+    """`force` is read by both rippers; only the song path is deduped on this side.
 
-    `rip_song` reads it: `if not flags.force_save and check_song_exists(...)`
-    (`src/rip.py:233`). `MVRipper.rip` has no equivalent branch at all, which is
-    what `test_run_music_video_ignores_force` checks against upstream's signature.
+    The seam passes `force` through as `Flags.force_save` on both paths, and upstream
+    honours it on both: `rip_song` under `if not flags.force_save and
+    check_song_exists(...)`, and -- since ad4027c, which is inside the v3 pin --
+    `MVRipper.rip` under `if not force_save and final_path.exists()`, where it reports
+    `logger.already_exist()` and returns.
+
+    **That second one used to not exist**, and this test used to assert its absence:
+    through 8b609df `MVRipper.rip` never read `flags`, so the music-video path
+    re-downloaded unconditionally and `force_save=False` could not make it skip. The
+    inversion is what makes this test assert the *presence* of the branch now, and the
+    message keeps saying what to do if upstream moves it again.
+
+    What did **not** change is the hub's own division of labour: `scheduler._execute`
+    still runs no filesystem duplicate check for a music video (`a music video lives in one
+    flat mv.saveDir`, so there is no album scope to compare against, and a `skipped` row
+    with a `skip_reason` would be a claim this path cannot substantiate). The skip that
+    now happens is upstream's, reported through its own status rather than as a hub
+    decision -- so a re-queued video already on disk stops re-downloading, which is a real
+    behavioural change of the pin and is recorded in `run_music_video`'s docstring.
     """
     from src.rip import Ripper
 
@@ -1048,18 +1066,29 @@ async def test_song_force_is_honoured_upstream_but_music_video_force_is_not(ripp
 
     await ripping_host.run_song(LEAF, force=False)
     assert ripping_host._ripper.calls[0][2].force_save is False
-    # The music-video path is the one where that value goes nowhere.
+    # The music-video path reads it too now, and the assertion is on upstream's own
+    # source so a release that stops reading it fails here rather than quietly
+    # re-downloading every queued video again.
     mv_source = inspect.getsource(
         __import__("src.mv", fromlist=["MVRipper"]).MVRipper.rip
     )
-    assert "force_save" not in mv_source, (
-        "upstream MVRipper.rip now reads force_save, so force is no longer inert "
-        "for music videos. Do three things: (1) update the run_music_video "
-        "docstring in hub/hub/ripper_host.py, which says the flag is ignored and "
-        "that a caller must not rely on it; (2) re-check whether the "
-        "scheduler's per-file skip decision should now apply to music videos, since it "
-        "previously could not; (3) if upstream's use is unconditional, drop the "
-        "claim that the music-video path has no 'already on disk' check."
+    assert "force_save" in mv_source, (
+        "upstream MVRipper.rip no longer reads force_save, so a music video has no "
+        "'already on disk' check again and every re-queue re-downloads it. Do three "
+        "things: (1) update the run_music_video docstring in hub/hub/ripper_host.py, "
+        "which now says upstream skips an existing video unless force is set; (2) "
+        "re-check whether the scheduler should start deduping music videos itself, "
+        "since the behavioural change the pin brought in has been reverted; (3) if "
+        "upstream removed the branch on purpose, say so where an operator reading "
+        "skip_reason would look."
+    )
+    # The skip itself, not only the branch: `already_exist` is what the hub sees when
+    # upstream declines to re-download, so its absence would mean the branch is dead
+    # code and the pin's behavioural change never actually happened.
+    assert "already_exist" in mv_source, (
+        "MVRipper.rip reads force_save but no longer reports already_exist, so the "
+        "skip is silent. The hub turns upstream's status into the job's outcome, and "
+        "without ALREADY_EXIST an existing video would look like a fresh download."
     )
 
 

@@ -2,7 +2,17 @@
 name = "amd-hub"
 version = "0.1.0"
 description = "Web UI over the AppleMusicDecrypt client and the wrapper-lite backend"
-requires-python = ">=3.11"
+# 3.13, and the number is a claim about what has been *tested*, not about what the syntax
+# needs. The image is `FROM python:3.13-slim` and CI runs 3.13; the suite has never been run
+# against 3.11 at all, so `>=3.11` was a promise nobody had kept. It is also the wrong shape
+# of promise in the other direction: a floor that admits versions the suite was never run on
+# turns "unpythonic code" and "untested interpreter" into the same failure.
+#
+# The predecessor to this line carried a story about 3.12 hanging for ever in
+# `asyncio.Server.close()`, and it was the reason given for not lowering the floor. The hang
+# does not reproduce (`uv run --locked --python 3.12 pytest -q` completes in ~105 s, failing
+# 133 tests on the version gap rather than wedging), so the floor is not standing on it.
+requires-python = ">=3.13"
 # Deliberately minimal, and each task adds only the deps it needs (see the plan's
 # Step 1 table) so that a pure-logic task stays fast and hermetic. The AppleMusicDecrypt
 # runtime set is the one exception, and it arrives in Task 6 below, because Task 6 is the
@@ -32,6 +42,15 @@ dependencies = [
     # a version this list no longer permits. So the floors below are a lower bound on
     # what has been *tested*, not a statement of what will work. Re-verify the seam with
     # `cd hub && uv run pytest tests/test_ripper_host.py -v` after any bump.
+    #
+    # **A new upstream import is a boot failure, not a test failure, unless this list is
+    # updated with it.** The v3 pin is the worked example: it added two imports (`rich` via
+    # `src/logger.py`, `pyplayready` via `src/mv.py`) and dropped one (`prompt-toolkit`,
+    # which nothing under `hub/hub/` imports). `uv sync --frozen` passes on the old lock
+    # either way, and `build_gate.py` passes too, because neither of them imports `src.*`
+    # -- so the first symptom was `RipperHost.start()` raising `ModuleNotFoundError` with a
+    # job already queued. `test_deployment.py`'s vendor-dependency superset check exists to
+    # turn that into a red test instead of a red rip.
     "creart>=0.3.0",
     "async-lru>=2.2.0",
     "loguru>=0.7.2",
@@ -41,9 +60,20 @@ dependencies = [
     "regex>=2026.2.28",
     "temari>=0.3.1",
     "mutagen>=1.47.0",
-    "prompt-toolkit>=3.0.52",
     "pycryptodome>=3.20.0",
     "pywidevine>=1.9.0",
+    # PlayReady: music videos, from the commit that made `MVRipper` able to decrypt the
+    # SL3000 variants. Imported by `src/mv.py` at module scope, so it is a boot-time
+    # dependency of the seam and not only of an MV rip.
+    "pyplayready>=0.8.5",
+    # The client's TUI moved from `prompt-toolkit` to `textual` at the v3 pin, and
+    # `src/logger.py` imports `rich` directly -- which is how a missing `rich` turns into a
+    # `ModuleNotFoundError` at `RipperHost.start()`, after the image has built and booted
+    # and a job has been queued. `textual` brings `rich` in, and `rich` is listed anyway so
+    # the direct import has a direct statement behind it rather than depending on another
+    # package's dependency resolution.
+    "textual>=8.2,<9",
+    "rich>=13.0",
     "tabulate>=0.10.0",
     "tenacity>=9.1.4",
     # Task 9. The HTTP surface. `fastapi` is the framework and `uvicorn[standard]` is
@@ -90,7 +120,7 @@ pythonpath = ["."]
 # project's history was a run that did not cover `hub/hub/ripper_host.py` with
 # that rule. Pin the rule set explicitly so the claim has a fixed meaning.
 line-length = 100
-target-version = "py311"
+target-version = "py313"
 
 [tool.ruff.lint]
 # E501 is off: the codebase is written to a ~100 column guide and 1362 hits of
