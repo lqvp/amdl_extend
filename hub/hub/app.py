@@ -319,7 +319,13 @@ def create_app(
         ripper=(
             ripper
             if ripper is not None
-            else RipperHost(config_path, on_progress=_progress)
+            else RipperHost(
+                config_path,
+                on_progress=_progress,
+                m3u8_concurrency=(
+                    resolved.m3u8_concurrency or max(2, resolved.wrapper_lanes)
+                ),
+            )
         ),
         supervisor=(
             supervisor

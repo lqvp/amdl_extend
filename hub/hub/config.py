@@ -97,6 +97,11 @@ class Settings(BaseModel):
     #: default: the hub has always been the kind of tool that waits to be looked at,
     #: and an operator who has not pointed it at anything must find it unchanged.
     notify_webhook_url: str = ""
+    #: The client's `/m3u8` concurrency. `0` means auto: `max(2, wrapper_lanes)`, because
+    #: the vendor default of 2 is sized for a single lite instance and the hub routes over
+    #: several. Higher values risk queueing inside a lane; lower values starve the metadata
+    #: phase. The vendor's other requests are not affected.
+    m3u8_concurrency: int = 0
     #: Retry a track once as `aac-legacy` when its requested codec is unavailable *and* the
     #: wrapper's `/m3u8` answers with a direct legacy media file rather than an HLS master.
     #: That is a real library class -- the track exists, but only as the legacy rendition --
@@ -135,6 +140,23 @@ def _flag(env: Mapping[str, str], key: str, default: bool) -> bool:
     raise RuntimeError(
         f"{key} must be one of 1/0, true/false, yes/no or on/off, got {raw!r}"
     )
+
+
+def _m3u8_count(env: Mapping[str, str]) -> int:
+    """`AMD_M3U8_CONCURRENCY`: 0/absent is auto, otherwise 1..16."""
+    raw = _text(env, "AMD_M3U8_CONCURRENCY", "")
+    if not raw:
+        return 0
+    try:
+        value = int(raw)
+    except ValueError:
+        raise RuntimeError(f"AMD_M3U8_CONCURRENCY must be an integer, got {raw!r}") from None
+    # 0 is the documented "auto" value, not an out-of-range number.
+    if value != 0 and not 1 <= value <= 16:
+        raise RuntimeError(
+            f"AMD_M3U8_CONCURRENCY must be between 1 and 16, or 0 for auto, got {value}"
+        )
+    return value
 
 
 def _port(env: Mapping[str, str], key: str, default: int) -> int:
@@ -336,4 +358,5 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         session_secret=_session_secret(source),
         notify_webhook_url=_text(source, "AMD_NOTIFY_WEBHOOK_URL", ""),
         codec_fallback=_flag(source, "AMD_CODEC_FALLBACK", True),
+        m3u8_concurrency=_m3u8_count(source),
     )

@@ -204,6 +204,12 @@ services:
       # an operator who wants lossless-or-nothing sets `0`.
       AMD_CODEC_FALLBACK: ${AMD_CODEC_FALLBACK:-1}
 
+      # The client's `/m3u8` concurrency. `0` (the default) is auto:
+      # `max(2, AMD_WRAPPER_LANES)`. The vendor default of 2 is sized for one lite instance;
+      # with lanes the client's requests spread over several VMs, and this semaphore was the
+      # only serialisation left in the metadata phase.
+      AMD_M3U8_CONCURRENCY: ${AMD_M3U8_CONCURRENCY:-0}
+
       # The dedup artist scope: `loose` or `strict`, and `loose` is the spec's default.
       # Listed here rather than left to the default because a container gets its environment
       # from *this file* -- `docker compose up` passes what is written here and nothing else

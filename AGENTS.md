@@ -263,6 +263,12 @@ holds the why-and-how at length; the invariants are:
   gate immediately, because a device-limited lane keeps answering `/status` with the
   storefronts it cached at login for up to a minute: a probe-first order would report `serving`
   for exactly the window in which routing a track there produces an empty download.
+- **The client's `/m3u8` semaphore is sized to the lane count, not the vendor default.**
+  Vendor `WrapperClient` defaults to 2 for a `lite` instance (one Android VM); the hub routes
+  over several lanes, so `create_app` passes `max(2, AMD_WRAPPER_LANES)` through the seam's
+  `WrapperCreator` subclass. `AMD_M3U8_CONCURRENCY` overrides it (1..16; 0 = auto). This only
+  shortens the metadata phase, which is ~20% of a track (median 2.3 s against 7.9 s of audio
+  transfer/decrypt); it is not a throughput fix on its own.
 - **The router's readiness round is single-flight, not cached.** Concurrent routed requests
   share one probe round, and a finished round is never reused, so a lane that logged out a
   moment ago is still observed on the next request. `ReadinessView` carries the per-lane states

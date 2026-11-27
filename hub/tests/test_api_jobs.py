@@ -2598,9 +2598,10 @@ async def test_create_app_hands_the_seam_a_live_progress_callback(settings, supe
         exercised. Here nothing attaches the handler except the factory.
         """
 
-        def __init__(self, config_path, *, on_progress=None):
+        def __init__(self, config_path, *, on_progress=None, m3u8_concurrency=None):
             self.config_path = config_path
             self._on_progress = on_progress
+            self.m3u8_concurrency = m3u8_concurrency
             handed_over.append(on_progress)
 
         started = False

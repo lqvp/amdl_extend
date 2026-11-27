@@ -569,7 +569,10 @@ def test_registers_every_creart_creator_in_dependency_order():
     # rather than an error. The complete-list comparison below is what catches a
     # seventh `add_creator`; the behavioural backstop is
     # `test_start_registers_the_six_creators_and_constructs_the_rippers`.
-    assert order == ["LoggerCreator", "ConfigCreator", "APICreator", "WrapperCreator",
+    # The wrapper creator is the seam's own subclass: it passes the deployment's
+    # `/m3u8` semaphore size to the client (the vendor default of 2 is sized for one lite).
+    # Still six registrations, and still in the vendor's dependency order.
+    assert order == ["LoggerCreator", "ConfigCreator", "APICreator", "_SizedWrapperCreator",
                      "DecryptorCreator", "MeasurerCreator"]
 
 
@@ -1894,3 +1897,16 @@ def test_a_task_error_is_explained_on_its_way_into_the_job_message(tmp_path, mon
     with pytest.raises(RipperHostError) as excinfo:
         host._raise_unless_finished(LEAF, _Task())
     assert "extended asset URLs" in str(excinfo.value)
+
+
+def test_the_host_keeps_the_m3u8_concurrency_it_was_given(tmp_path):
+    """The seam passes it to the custom creator; the creator is only reachable at start.
+
+    Pinned on the host's own record because the client is vendor code: a value that never
+    reaches `_m3u8_concurrency_override` would leave the vendor default of 2 in place and
+    look exactly like "raising it made no difference".
+    """
+    from hub.ripper_host import RipperHost
+
+    host = RipperHost(tmp_path / "config.toml", m3u8_concurrency=4)
+    assert host._m3u8_concurrency == 4  # noqa: SLF001 - the seam's own hand-off

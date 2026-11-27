@@ -95,6 +95,9 @@ _REQUIRED_CONFIG_SECTIONS = ("region", "instance", "localInstance", "download", 
 # creart's creators live in a process-global list, so this is a process-global
 # fact and belongs at module scope rather than on an instance.
 _creators_registered = False
+#: The `/m3u8` semaphore size the custom `WrapperCreator` applies. Set by the host before
+#: the client is created; `None` keeps the vendor's own choice.
+_m3u8_concurrency_override: int | None = None
 
 # creart caches its instances in a module-level dict that nothing can evict, so
 # closing the process-global WrapperClient is a one-way door for the whole process.
@@ -343,7 +346,31 @@ def _register_creators() -> None:
     from src.api import APICreator
     add_creator(APICreator)
     from src.wrapper import WrapperCreator
-    add_creator(WrapperCreator)
+
+    class _SizedWrapperCreator(WrapperCreator):
+        """`WrapperCreator` with the client's `/m3u8` semaphore sized for this deployment.
+
+        The vendor's default is 2 for a `lite` instance (its comment: one lite runs a single
+        Android VM, so two concurrent requests avoids queueing). The hub runs several lanes
+        behind a router, so the client's requests spread over more than one VM and the
+        semaphore is the only thing that serialises the metadata phase. Sizing it to the lane
+        count (at least the vendor default) is the seam's one adjustment; the alternate was
+        editing the vendor tree, which this repository deliberately does not do.
+        """
+
+        @staticmethod
+        def create(create_type):
+            from creart import it
+            from src.config import Config
+
+            config = it(Config)
+            return create_type(
+                config.instance.url,
+                config.instance.secure,
+                m3u8_concurrency=_m3u8_concurrency_override,
+            )
+
+    add_creator(_SizedWrapperCreator)
     from src.decrypt import DecryptorCreator
     add_creator(DecryptorCreator)
     from src.measurer import MeasurerCreator
@@ -360,7 +387,13 @@ class RipperHost:
     rather than be built per job.
     """
 
-    def __init__(self, config_path: Path, *, on_progress: Callable | None = None) -> None:
+    def __init__(
+        self,
+        config_path: Path,
+        *,
+        on_progress: Callable | None = None,
+        m3u8_concurrency: int | None = None,
+    ) -> None:
         """`config_path` is `<vendor root>/config.toml`; `on_progress` is optional.
 
         **The optional progress callback is keyword-only and defaults to `None`, which is
@@ -379,6 +412,10 @@ class RipperHost:
         # the only thing that matters is whether it is called. A non-callable truthy value
         # fails at the first progress tick, in a message that names this argument.
         self._on_progress = on_progress
+        #: The client's `/m3u8` semaphore size, or `None` for the vendor default. Set by
+        #: `create_app` to `max(2, wrapper_lanes)` so the metadata phase is not serialised
+        #: below the lane count; `AMD_M3U8_CONCURRENCY` overrides it.
+        self._m3u8_concurrency = m3u8_concurrency
         # Where the `Task` each rip left behind is kept, for `run_song` to read the outcome
         # from. See `_TaskSink` for why the outcome has to be read at all.
         self._tasks = _TaskSink()
@@ -501,6 +538,8 @@ class RipperHost:
                     f"letting the client read an unvalidated config"
                 )
 
+            global _m3u8_concurrency_override
+            _m3u8_concurrency_override = self._m3u8_concurrency
             _register_creators()
 
             from creart import it

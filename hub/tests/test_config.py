@@ -205,3 +205,17 @@ def test_codec_fallback_defaults_on_and_accepts_the_usual_spellings():
         assert load_settings({**base, "AMD_CODEC_FALLBACK": raw}).codec_fallback is True
     with pytest.raises(RuntimeError, match="AMD_CODEC_FALLBACK"):
         load_settings({**base, "AMD_CODEC_FALLBACK": "flase"})
+
+
+def test_m3u8_concurrency_defaults_to_auto_and_is_bounded():
+    """0/absent means `max(2, lanes)`; a value outside 1..16 is refused by name."""
+    base = {"AMD_PASSWORD": "x", "AMD_LIBRARY_ROOTS": "/library"}
+    assert load_settings(base).m3u8_concurrency == 0
+    assert load_settings({**base, "AMD_M3U8_CONCURRENCY": "0"}).m3u8_concurrency == 0, (
+        "0 is the documented auto value and compose passes it explicitly"
+    )
+    assert load_settings({**base, "AMD_M3U8_CONCURRENCY": "6"}).m3u8_concurrency == 6
+    with pytest.raises(RuntimeError, match="AMD_M3U8_CONCURRENCY"):
+        load_settings({**base, "AMD_M3U8_CONCURRENCY": "0x4"})
+    with pytest.raises(RuntimeError, match="AMD_M3U8_CONCURRENCY"):
+        load_settings({**base, "AMD_M3U8_CONCURRENCY": "17"})
