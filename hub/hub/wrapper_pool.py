@@ -283,6 +283,43 @@ class WrapperPool:
         return any(lane.running for lane in self._lanes)
 
     @property
+    def servable(self) -> bool:
+        """Any lane both up and free of a fatal Apple-side condition."""
+        return any(getattr(lane, "servable", lane.running) for lane in self._lanes)
+
+    @property
+    def failure(self):
+        """The retained fatal reason, but only when *no* lane can serve.
+
+        One lane's device limit is not the deployment's state while a sibling is serving, and
+        saying so on the aggregate card would send the operator to fix an account that is not
+        the one failing. Per-lane facts stay in `GET /api/wrapper/lanes`.
+        """
+        if self.servable:
+            return None
+        for lane in self._lanes:
+            failure = getattr(lane, "failure", None)
+            if failure is not None:
+                return failure
+        return None
+
+    @property
+    def failure_detail(self) -> str:
+        if self.servable:
+            return ""
+        for lane in self._lanes:
+            detail = getattr(lane, "failure_detail", "")
+            if detail:
+                return detail
+        return ""
+
+    @property
+    def device_id(self) -> str | None:
+        """Always `None` for a pool: a device id belongs to one lane, and there is no single
+        one for the deployment. The lane listing carries each lane's own value."""
+        return None
+
+    @property
     def adopted(self) -> bool:
         return self.ripping_lane.adopted
 
@@ -369,15 +406,15 @@ class WrapperPool:
             # were down when this wait started, so a lane that came back in the meantime is
             # counted by nothing -- and the guard would cancel rips against a stale `down` for
             # a deployment that is serving. Waiting again is safe: the lanes that are still up
-            # block this loop, and the ones that are down return immediately but `running`
+            # block this loop, and the ones that are down return immediately but `servable`
             # keeps the loop from spinning for ever.
-            if not self.running:
+            if not self.servable:
                 break
         # The first verdict that actually claims the lane is gone. Every one of them has, by
         # the time `gather` returns -- the loop above cannot finish otherwise -- so this is
         # only about which sentence the parked job carries.
         for verdict in verdicts:
-            if verdict is not None and verdict.kind in {"down", "unreachable"}:
+            if verdict is not None and verdict.kind in {"down", "unreachable", "fatal"}:
                 return verdict
         return verdicts[0]
 
@@ -388,9 +425,14 @@ class WrapperPool:
         to decide "can this deployment download anything", and with several lanes the answer is
         "yes" if any lane has regions. Storefronts are per account, so lanes are expected to
         report the same set; a union costs nothing then and is still true when they differ.
+
+        **A gated lane is not asked.** A device-limited lane still answers `/status` from its
+        cached storefronts, and including it would let the aggregate claim `serving` for a
+        deployment whose only lane with an account cannot serve a single track.
         """
+        servable = [lane for lane in self._lanes if getattr(lane, "servable", lane.running)]
         payloads = await asyncio.gather(
-            *(lane.status() for lane in self._lanes if lane.running),
+            *(lane.status() for lane in servable),
             return_exceptions=True,
         )
         regions: list[str] = []
