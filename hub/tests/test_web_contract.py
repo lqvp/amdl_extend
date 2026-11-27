@@ -1599,3 +1599,24 @@ def test_the_queue_is_rendered_as_a_window_with_a_load_more_cursor():
         "a frame outside the loaded window must not grow the table back to 36k rows"
     )
     assert "hydrateJobs(totals.created.slice(0, 300))" in script
+
+
+def test_the_queue_page_has_an_overall_progress_dashboard():
+    """A bar, the rate, the ETA, disk and lanes -- without reading the table or the chips.
+
+    The table is a window of rows; the dashboard is the one place "how much is left and how
+    fast" is answered. Pinned on the markup and the script's use of `/api/stats`, because the
+    arithmetic is the browser's and the server side is covered by the endpoint test.
+    """
+    template = (TEMPLATES_DIR / "queue.html").read_text(encoding="utf-8")
+    script = (WEB / "static/app.js").read_text(encoding="utf-8")
+
+    assert 'id="stats"' in template
+    assert 'id="stats-fill"' in template
+    assert 'id="stats-chart"' in template
+    for field in ("remaining", "rate", "processed-rate", "eta", "running", "lanes", "failed", "disk"):
+        assert f'id="stats-{field}"' in template, field
+    assert '"/api/stats"' in script
+    assert "function refreshStats()" in script
+    assert "function drawSpark(" in script
+    assert "refreshStats();" in script

@@ -227,6 +227,12 @@ messages in that family are catalogue facts -- the track is not available in the
 and the queue carries the client's reason verbatim; re-queueing will not change them.
 `AMD_CODEC_FALLBACK=0` keeps lossless-or-nothing behaviour.
 
+**"How much is left, how fast, and will the disk hold it?"** The Queue page's dashboard has
+an overall progress bar, remaining, saved and processed per minute, ETA at the processed rate,
+ripping/lanes, failed, disk free, and a saved-per-minute sparkline for the last 30 minutes. It
+is one `/api/stats` read every five seconds; the per-row bars show bytes for a running track
+whose total is not known yet.
+
 **"The queue page opens instantly even with a huge queue."** The table is a window (the
 oldest 500 active rows, plus the recent finished page) and the rest is paged in as it drains;
 the library count is a cached background walk, so it can read `scanning…` for about two

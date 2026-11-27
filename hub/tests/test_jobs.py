@@ -2018,3 +2018,37 @@ def test_queue_window_reports_no_cursor_when_the_queue_fits(tmp_path):
         assert len(window["jobs"]) == 1
     finally:
         store.close()
+
+
+def test_stats_reports_rates_windows_and_a_zero_filled_series(tmp_path):
+    """The dashboard's numbers: what finished in the last minute/five/fifteen, and a series.
+
+    `done` and `processed` are separate because skipped and failed tracks free a worker just
+    the same; a queue of already-on-disk tracks drains fast with a flat saved/min line.
+    """
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    try:
+        leaves = [
+            Leaf(
+                adam_id=str(i), title=f"t{i}", album_name="A", artist_name="X", codec="alac",
+                language="ja", url="https://music.apple.com/jp/album/x/1", storefront="jp",
+            )
+            for i in range(1, 4)
+        ]
+        store.create_batch("https://music.apple.com/jp/album/x/1", "album", leaves, force=False)
+        for job_id in (1, 2, 3):
+            store.mark(job_id, "done")
+
+        stats = store.stats()
+
+        assert stats["counts"]["done"] == 3
+        assert stats["throughput"]["done_1m"] == 3
+        assert stats["throughput"]["done_5m"] == 3
+        assert stats["throughput"]["processed_5m"] == 3
+        assert len(stats["per_minute"]) == 30
+        last = stats["per_minute"][-1]
+        assert last["done"] == 3
+        # Zero-filled: a minute with nothing finished is a gap, not a missing bucket.
+        assert stats["per_minute"][0]["done"] == 0
+    finally:
+        store.close()

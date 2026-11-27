@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import shutil
 import sys
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -535,6 +536,45 @@ async def list_active_jobs(
         "jobs": [job_to_dict(job) for job in page["jobs"]],
         "has_more": page["has_more"],
         "after_id": page["after_id"],
+    }
+
+
+@router.get("/api/stats")
+async def stats(request: Request) -> dict:
+    """The queue dashboard's one round trip: counts, rates, series, disk and lanes.
+
+    Deliberately one endpoint rather than five: the page refreshes every five seconds, and
+    five requests would be five chances to disagree. `library` comes from the shared scan
+    cache (never a walk); `disk` is one `statvfs` on the library root.
+    """
+    state = request.app.state
+    snapshot = state.jobs.stats()
+    try:
+        usage = shutil.disk_usage(state.settings.library_roots[0])
+        disk = {"total": usage.total, "used": usage.used, "free": usage.free}
+    except OSError:
+        disk = None
+    lanes = getattr(state.supervisor, "lanes", None)
+    if lanes is None:
+        running_lanes, total_lanes = (1 if state.supervisor.running else 0), 1
+    else:
+        running_lanes = sum(1 for lane in lanes if lane.running)
+        total_lanes = len(lanes)
+    scan = await state.library_cache.current()
+    return {
+        "counts": snapshot["counts"],
+        "throughput": snapshot["throughput"],
+        "per_minute": snapshot["per_minute"],
+        "pool": {
+            "ripping": len(state.ripping_adam_ids),
+            "limit": max(1, state.settings.rip_concurrency),
+        },
+        "lanes": {"running": running_lanes, "total": total_lanes},
+        "disk": disk,
+        "library": {
+            "albums": len(scan.albums) if scan is not None else None,
+            "scanning": scan is None,
+        },
     }
 
 

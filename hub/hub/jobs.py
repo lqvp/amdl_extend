@@ -89,7 +89,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Collection, Container, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
@@ -1063,6 +1063,70 @@ class JobStore:
             f"SELECT * FROM job WHERE id IN ({placeholders}) ORDER BY id", ids
         ).fetchall()
         return [_job_from_row(row) for row in rows]
+
+    def stats(self) -> dict:
+        """Counts, throughput windows and a per-minute series for the queue dashboard.
+
+        The dashboard asks for "how fast is it going" and "how long is left", which the raw
+        counts cannot answer. A finished row's `finished_at` is the only timestamp that
+        measures *completion*, so the windows are computed from it rather than from the
+        client's recent frames: a reload, a second tab and a reconnect all see the same
+        numbers, and a tab that was in the background for an hour is not told the queue just
+        started. Thirty minutes is the widest window the page shows; one scan of that range
+        costs what thirty-eight thousand rows cost, and the page asks once every five seconds.
+
+        `done` is the save rate; `processed` includes skipped and failed because they free a
+        worker just the same, and the ETA of *draining* the queue is the processed rate. The
+        two are reported separately for that reason -- a queue of already-on-disk tracks
+        drains fast while the saved-per-minute line stays flat.
+        """
+        counts = self.counts()
+        now = datetime.now(UTC)
+        since = (now - timedelta(minutes=31)).isoformat()
+        rows = self._conn.execute(
+            "SELECT status, finished_at FROM job "
+            "WHERE finished_at IS NOT NULL AND finished_at >= ?",
+            (since,),
+        ).fetchall()
+        finished: list[tuple[str, datetime]] = []
+        for row in rows:
+            try:
+                at = datetime.fromisoformat(row["finished_at"])
+            except (TypeError, ValueError):
+                continue
+            if at.tzinfo is None:
+                at = at.replace(tzinfo=UTC)
+            finished.append((row["status"], at))
+
+        processed_statuses = {"done", "skipped", "failed"}
+
+        def count_since(seconds: int, statuses: set[str]) -> int:
+            cutoff = now - timedelta(seconds=seconds)
+            return sum(1 for status, at in finished if at >= cutoff and status in statuses)
+
+        throughput = {
+            "done_1m": count_since(60, {"done"}),
+            "done_5m": count_since(300, {"done"}),
+            "done_15m": count_since(900, {"done"}),
+            "processed_1m": count_since(60, processed_statuses),
+            "processed_5m": count_since(300, processed_statuses),
+        }
+
+        # Zero-filled buckets, so the chart's x-axis is stable and a quiet five minutes is a
+        # gap in the bars rather than bars sliding left.
+        buckets: dict[str, dict[str, int]] = {}
+        for status, at in finished:
+            minute = at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M")
+            bucket = buckets.setdefault(minute, {"done": 0, "skipped": 0, "failed": 0})
+            if status in bucket:
+                bucket[status] += 1
+        start = (now - timedelta(minutes=29)).replace(second=0, microsecond=0)
+        series = []
+        for offset in range(30):
+            minute = (start + timedelta(minutes=offset)).strftime("%Y-%m-%dT%H:%M")
+            bucket = buckets.get(minute, {"done": 0, "skipped": 0, "failed": 0})
+            series.append({"minute": minute, **bucket})
+        return {"counts": counts, "throughput": throughput, "per_minute": series}
 
     def counts(self) -> dict[str, int]:
         """Count all statuses in SQL so summaries do not materialize the queue."""

@@ -325,6 +325,9 @@
   var activeHasMore = Boolean(queueWindow && queueWindow.dataset.hasMore === "true");
   var loadingMore = false;
   var loadMoreTimer = null;
+  var statsFill = document.getElementById("stats-fill");
+  var statsTrack = document.getElementById("stats-track");
+  var statsLabel = document.getElementById("stats-progress-label");
   var jobs = new Map();
   var jobRevisions = new Map();
   var queueCounts = null;
@@ -380,7 +383,13 @@
       done.value = job.progress;
       td.appendChild(done);
     } else if (job.status === "running") {
+      // No fraction means no total yet (or a music video, which has no bytes at all). An
+      // indeterminate bar plus whatever bytes have arrived is the honest picture; a 0% bar
+      // would claim the transfer had not started.
       td.appendChild(el("progress"));
+      if (job.bytes_done) {
+        td.appendChild(el("span", "muted small", " " + formatBytes(job.bytes_done)));
+      }
     } else {
       td.appendChild(el("span", "muted", "—"));
     }
@@ -1037,6 +1046,100 @@
       });
   }
 
+  /* -- the dashboard -------------------------------------------------------
+   *
+   * `/api/stats` is the one round trip: counts, the 1/5/15-minute rates, the 30-minute series,
+   * disk and lanes. Everything here is a text write plus one SVG rebuild, so a five-second
+   * refresh costs nothing next to the WebSocket traffic the page already carries.
+   */
+  function formatBytes(bytes) {
+    if (bytes === null || bytes === undefined || isNaN(bytes)) return "\u2014";
+    var units = ["B", "KB", "MB", "GB", "TB"];
+    var value = Number(bytes);
+    var index = 0;
+    while (value >= 1024 && index < units.length - 1) {
+      value /= 1024;
+      index += 1;
+    }
+    var text = index === 0 || value >= 10 ? Math.round(value) : value.toFixed(1);
+    return text + " " + units[index];
+  }
+
+  function statsText(id, text) {
+    var node = document.getElementById(id);
+    if (node) node.textContent = text;
+  }
+
+  function drawSpark(series) {
+    var svg = document.getElementById("stats-chart");
+    if (!svg) return;
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+    var width = svg.clientWidth || 600;
+    var height = svg.clientHeight || 56;
+    svg.setAttribute("viewBox", "0 0 " + width + " " + height);
+    var ns = "http://www.w3.org/2000/svg";
+    var max = 1;
+    series.forEach(function (bucket) { max = Math.max(max, bucket.done || 0); });
+    var slot = width / Math.max(1, series.length);
+    var barWidth = Math.max(1, slot * 0.7);
+    series.forEach(function (bucket, index) {
+      var value = bucket.done || 0;
+      var barHeight = Math.round((value / max) * (height - 2));
+      var rect = document.createElementNS(ns, "rect");
+      rect.setAttribute("x", (index * slot + (slot - barWidth) / 2).toFixed(1));
+      rect.setAttribute("y", String(height - barHeight));
+      rect.setAttribute("width", barWidth.toFixed(1));
+      rect.setAttribute("height", String(value ? Math.max(2, barHeight) : 0));
+      rect.setAttribute("rx", "1");
+      var title = document.createElementNS(ns, "title");
+      var at = new Date(bucket.minute + ":00Z");
+      title.textContent =
+        (isNaN(at) ? bucket.minute : at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })) +
+        ": " + value + " saved";
+      rect.appendChild(title);
+      svg.appendChild(rect);
+    });
+  }
+
+  function refreshStats() {
+    return fetch("/api/stats", { credentials: "same-origin" })
+      .then(function (response) { return response.ok ? response.json() : null; })
+      .then(function (stats) {
+        if (!stats) return;
+        var counts = stats.counts || {};
+        var remaining =
+          (counts.queued || 0) + (counts.waiting || 0) + (counts.running || 0);
+        var total = counts.total || 0;
+        var processed = Math.max(0, total - remaining);
+        var percent = total ? (processed / total) * 100 : 0;
+        if (statsFill) statsFill.style.width = Math.min(100, percent).toFixed(1) + "%";
+        if (statsTrack) statsTrack.setAttribute("aria-valuenow", String(Math.round(percent)));
+        if (statsLabel) {
+          statsLabel.textContent =
+            processed.toLocaleString() + " / " + total.toLocaleString() + " processed (" +
+            (percent ? percent.toFixed(percent < 10 ? 1 : 0) : "0") + "%) \u00b7 " +
+            remaining.toLocaleString() + " remaining";
+        }
+        var savedRate = (stats.throughput.done_5m || 0) / 5;
+        var processedRate = (stats.throughput.processed_5m || 0) / 5;
+        statsText("stats-remaining", remaining.toLocaleString());
+        statsText("stats-rate", savedRate.toFixed(1));
+        statsText("stats-processed-rate", processedRate.toFixed(1));
+        statsText(
+          "stats-eta",
+          remaining && processedRate > 0 ? formatDuration(remaining / processedRate) : "\u2014"
+        );
+        statsText("stats-running", (stats.pool ? stats.pool.ripping : 0) + "/" + (stats.pool ? stats.pool.limit : 0));
+        statsText("stats-lanes", (stats.lanes ? stats.lanes.running : 0) + "/" + (stats.lanes ? stats.lanes.total : 0));
+        statsText("stats-failed", (counts.failed || 0).toLocaleString());
+        statsText("stats-disk", stats.disk ? formatBytes(stats.disk.free) + " free" : "\u2014");
+        drawSpark(stats.per_minute || []);
+      })
+      .catch(function () {
+        /* The next five-second beat tries again; a stale dashboard is not a broken queue. */
+      });
+  }
+
   // -- the stream ---------------------------------------------------------
 
   /* The log pane is `aria-live`, and it is also the only thing on the page that grows
@@ -1328,7 +1431,9 @@
     });
     // The rate is over a sliding window, so it moves with the clock as well as with frames.
     renderOverview();
+    refreshStats();
   }, 5000);
+  refreshStats();
 
   // -- actions ------------------------------------------------------------
 

@@ -199,7 +199,8 @@ async def test_every_route_but_health_requires_a_session(running):
     #
     # 35 -> 42 adds the bounded active page (`GET /api/jobs/active`), which the queue
     # window's cursor addresses. It is a route of its own so the unbounded `/api/jobs`
-    # listing keeps its meaning for every existing caller.
+    # listing keeps its meaning for every existing caller. 42 -> 43 is `/api/stats`, the
+    # dashboard's single round trip.
     #
     # 35 -> 41 is the multi-lane surface, and it is six routes rather than one because a lane
     # has to be *addressable*: `GET /api/wrapper/lanes` lists them and the five actions
@@ -207,8 +208,8 @@ async def test_every_route_but_health_requires_a_session(running):
     # in the path. That is deliberate -- the alternative is a `?lane=` parameter, which would
     # put the lane in a string nobody validates against the configured count, and these five
     # are exactly the routes whose un-suffixed forms must keep meaning lane 0.
-    assert len(table) == 42, (
-        f"the route table has {len(table)} entries, not 42: {table}. A new HTTP route is "
+    assert len(table) == 43, (
+        f"the route table has {len(table)} entries, not 43: {table}. A new HTTP route is "
         f"expected to change this number -- add it to OPEN_WITHOUT_A_SESSION only if it "
         f"genuinely has to be reachable without a session."
     )
@@ -5799,3 +5800,19 @@ async def test_status_says_scanning_before_the_first_library_walk(running, authe
     assert body["library"]["scanning"] is True
     assert body["library"]["albums"] == 0
     assert body["library"]["degraded_roots"] == []
+
+
+async def test_the_stats_endpoint_is_one_round_trip_for_the_dashboard(
+    running, authed, settings, ripper
+):
+    """Counts, rates, the series, disk and lanes -- one response, so they cannot disagree."""
+    await authed.post("/api/jobs", json={"urls": [ALBUM_URL], "codec": "alac"})
+    body = (await authed.get("/api/stats")).json()
+
+    assert body["counts"]["queued"] == 1
+    assert set(body["throughput"]) >= {"done_1m", "done_5m", "done_15m", "processed_5m"}
+    assert len(body["per_minute"]) == 30
+    assert body["pool"] == {"ripping": 0, "limit": max(1, settings.rip_concurrency)}
+    assert body["lanes"] == {"running": 0, "total": 1}
+    assert body["disk"]["free"] > 0
+    assert body["library"]["scanning"] in (True, False)

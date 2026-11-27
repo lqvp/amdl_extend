@@ -206,6 +206,12 @@ cd hub && uv run pytest -v                   # ~880 tests; `--collect-only -q` c
   page carries `history.active_after_id` / `active_has_more`; the client slides the window as
   rows finish (`/api/jobs/active`), and frames outside the loaded window are ignored so the
   table cannot grow back to the full queue.
+- **The queue page has a progress dashboard, fed by one `/api/stats` round trip.** The bar,
+  saved/processed per minute (5-minute window), ETA at the processed rate, remaining, ripping,
+  lanes, failed, disk free and a zero-filled 30-minute per-minute series all come from
+  `JobStore.stats()`, which reads `finished_at` rather than the client's frames so a reload or
+  a second tab sees the same numbers. The page refreshes it on its five-second beat; the
+  series is built by `app.js` as plain SVG (no chart library, CSP unchanged).
 - **The library scan is 153 s on the real tree (6,513 albums), and it is never on a page's
   critical path.** `LibraryScanCache` holds the last scan, refreshes it in the background
   (TTL 300 s) and is pre-warmed at startup; `_library_summary` answers `scanning: true`

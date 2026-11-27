@@ -301,6 +301,35 @@
 <section class="card">
   <h2>Queue</h2>
 
+  {#- **The dashboard answers what the table cannot.** The table is a window of rows; a reader
+      wants "how much is processed, how fast, how long left, is the disk filling" without
+      adding up chips. One `/api/stats` round trip (counts, 1/5/15-minute rates, the 30-minute
+      per-minute series, disk, lanes) feeds this; `app.js` refreshes it on the same five-second
+      beat as the rest of the page. -#}
+  <div id="stats" class="stats">
+    <div class="stats-progress">
+      <div class="progress-track" id="stats-track" role="progressbar"
+           aria-label="Queue progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+        <div class="progress-fill" id="stats-fill"></div>
+      </div>
+      <p id="stats-progress-label" class="muted small">Loading progress&hellip;</p>
+    </div>
+    <dl class="stats-grid">
+      <div><dt>Remaining</dt><dd id="stats-remaining">&ndash;</dd></div>
+      <div><dt>Saved / min <span class="muted small">5m</span></dt><dd id="stats-rate">&ndash;</dd></div>
+      <div><dt>Processed / min <span class="muted small">5m</span></dt><dd id="stats-processed-rate">&ndash;</dd></div>
+      <div><dt>ETA</dt><dd id="stats-eta">&ndash;</dd></div>
+      <div><dt>Ripping</dt><dd id="stats-running">&ndash;</dd></div>
+      <div><dt>Lanes</dt><dd id="stats-lanes">&ndash;</dd></div>
+      <div><dt>Failed</dt><dd id="stats-failed">&ndash;</dd></div>
+      <div><dt>Disk free</dt><dd id="stats-disk">&ndash;</dd></div>
+    </dl>
+    <div class="stats-spark">
+      <span class="muted small">saved per minute &middot; last 30 min</span>
+      <svg id="stats-chart" role="img" aria-label="Saved tracks per minute for the last 30 minutes"></svg>
+    </div>
+  </div>
+
   {#- The counts, so the state of the queue is readable without reading the queue. Rendered
       from the same `queue_counts` the page has always had -- no new query, and no way for a
       summary to disagree with the table because it is the same numbers. -#}
