@@ -35,8 +35,17 @@ build the image, and `.gitignore` and `.dockerignore` both exclude
 enter the build context. (Docker reads only `.dockerignore` — upstream trees' own
 `.gitignore`s do not apply to the build context.)
 
+**Both pins were re-audited on 2026-11-27, and neither moved.** The vendor pin is `v3`'s tip —
+`git ls-remote --symref` resolves HEAD to `refs/heads/v3` at `e1fc954b`, so there is nothing to
+take. The wrapper pin stands: the C-era `patch-1` branch on the same upstream was examined and
+not adopted, and adopting it is its own change rather than a pin bump. Evidence and the
+conditions for ever taking it are in `docs/upstream-pins.md` §3 and §3.5.
+
 Moving a pin is still deliberate: `wrapper`'s `rootfs/` is 101 tracked files, 98 of them
 `.so` (the rest are `.gitkeep`, `linker64` and `tzdata`), so a re-pin changes the payload.
+And `lite`'s tip is not a bump at all: it deletes the C launcher this image builds
+(`wrapper-lite-rootless.c`, `BUILD_HOST_LAUNCHERS`) and wants `cap_add: SYS_ADMIN`, which
+this deployment forbids, so re-pinning to it is a port.
 
 ## The vendor tree: where it is, and what is CWD-relative
 
@@ -126,7 +135,7 @@ copy that the build ignores, so an edit made there cannot reach the image and
 cp .env.example .env && $EDITOR .env        # AMD_PASSWORD is required
 docker compose up -d --build
 docker compose logs -f amd-hub
-cd hub && uv run pytest -v                   # ~775 tests; `--collect-only -q` counts
+cd hub && uv run pytest -v                   # ~860 tests; `--collect-only -q` counts
 ```
 
 ### Verifying changes
@@ -144,8 +153,9 @@ cd hub && uv run pytest -v                   # ~775 tests; `--collect-only -q` c
   interpreters the suite had never been run on.
 - On a **fresh clone** the suite first needs the vendor tree: clone
   `AppleMusicDecrypt` at the Dockerfile's `VENDOR_COMMIT` and copy
-  `config.example.toml` → `config.toml` (CI does both). Without it 73 tests fail and
-  125 skip (measured against the current pin).
+  `config.example.toml` → `config.toml` (CI does both). Without it about 73 tests fail and
+  125 skip (measured against the pin, before the recent additions; the exact split drifts as the
+  suite grows).
 - Any `docker compose` subcommand on a fresh checkout fails on the `:?` guards by
   design — compose interpolates the whole file before anything else. Copy `.env` first.
 - `hub/deploy/` holds the deployment's probes: `build_gate.py` runs as the image's
@@ -183,8 +193,21 @@ cd hub && uv run pytest -v                   # ~775 tests; `--collect-only -q` c
   `/opt/wrapper/rootfs/data`.
 - **Boot time:** ~65–75 s with no Apple account, ~20 s with one logged in.
   `start_period: 120s` covers the no-account case.
-- **An open WebSocket connection delays shutdown.** Close browser tabs on `/queue`
-  before restarting.
+- **Closing `/queue` tabs still shortens a stop, but no longer unblocks one.** uvicorn 0.54
+  fails the WebSocket protocol with 1012 on shutdown, so an open tab cannot hold the process;
+  `timeout_graceful_shutdown=15` caps that wait, and closing the tabs is what avoids it. The
+  drain after it is separate: in-flight downloads get up to 300 s, `:8080` is already closed
+  while it runs, and the lifespan logs
+  `shutting down: finishing in-flight downloads ... up to 300s` so a slow stop does not read
+  as a hang.
+- **`running` rows do not survive an ungraceful stop.** `JobStore.recover_interrupted` requeues
+  them to `waiting` at boot: `claim_next` only takes `queued` and the API refuses to retry
+  `running`, so without the sweep such a row displays as a download in progress for ever.
+- **Progress writes are coalesced, and the DB is WAL with `synchronous=NORMAL`.** The seam
+  samples at 10 Hz; `_apply_progress` skips a write+publish when the fraction moved less than
+  1% and the last write was under 0.5 s ago, while terminal marks always write.
+  `synchronous=NORMAL` keeps committed rows across a process crash; a power cut can lose the
+  last few writes and the DB stays consistent.
 - **Apple credentials are a deliberate exposure.** They reach the wrapper on a
   login child's argv. Never write them to the image, compose, or any `ENV`.
 
@@ -219,6 +242,47 @@ holds the why-and-how at length; the invariants are:
   `rip_concurrency` leaves lanes idle, which is logged at startup
   (`wrapper_pool.idle_lane_warning`) rather than corrected — silently clamping would be a
   throughput claim nobody could check.
+- **A lane's readiness gate is closed by the log, not by a probe.** The supervisor reads the
+  *serving* child's own `dialogHandler` lines — a closed set: `Device limit reached` →
+  `device-limit`, `has been disabled`/`has been locked` → `account-disabled` — and closes the
+  gate immediately, because a device-limited lane keeps answering `/status` with the
+  storefronts it cached at login for up to a minute: a probe-first order would report `serving`
+  for exactly the window in which routing a track there produces an empty download.
+- **The router's readiness round is single-flight, not cached.** Concurrent routed requests
+  share one probe round, and a finished round is never reused, so a lane that logged out a
+  moment ago is still observed on the next request. `ReadinessView` carries the per-lane states
+  the refusal message quotes.
+
+### Wrapper failure taxonomy
+
+Three vocabularies, deliberately unequal: the supervisor's observation (`serving`,
+`no-account`, `down`, `unreachable`, `fatal`), the API's `reason` key, and the park message a
+waiting row carries (`PARK_MESSAGES` in `hub/hub/scheduler.py`).
+
+- **`device-limit` / `account-disabled` are Apple-side.** No restart or login in this hub fixes
+  them; the page names the runbook (Manage Devices, or appleid.apple.com). The cause is
+  retained after the process is gone, so a dead lane is still explained. A death after serving
+  costs exactly one automatic restart to confirm the state is deterministic, then **latches** —
+  no further automatic restart happens. A start that meets the condition fails immediately,
+  without that restart. Start clears the latch and attempts once: either the wrapper-wide Start
+  or a lane's own **Retry laneN** button, where `laneN` is that lane's `LaneSpec.id`.
+  `/api/status`'s `wrapper` object and every `/api/wrapper/lanes` entry carry read-only `reason`
+  (the machine key) and `detail`, plus `device_id` where that lane has an explicit one.
+- **`no-account` is not a process fault.** The wrapper is up and answering `/status` with empty
+  `regions`; log in to that lane. Its park reason says so and the row resumes after login.
+- **`down` / `unreachable` stay retryable.** They are the hub's view of a wrapper it cannot
+  ask, and they never carry the vendor client's terminal marker.
+- **The router's refusal is terminal only when every observed lane is `no-account`.** Only then
+  does the message contain `"no such account"` — the substring `AppleMusicDecrypt`'s
+  `_retry_policy` needs to stop retrying (otherwise: 8 attempts, up to 30 s of waiting).
+  Down, unreachable and fatal refusals keep the client retrying. A test greps the vendored file
+  for the marker so the coupling cannot rot silently.
+- **The generic "no wrapper is running…" message is a fallback.** "no wrapper is running. Start
+  it from this page; if it was started and stopped, the reason is in the log below." applies
+  only to a death with no retained cause; a retained cause outranks it.
+- **`RESUME_STABLE_SECONDS` (2 s) is the other half of parking.** Parked jobs are released only
+  after 2 s of uninterrupted readiness, so a restarting lane's brief `serving` blip cannot
+  requeue the whole parked queue at once. Newly queued jobs are still claimed immediately.
 
 ### Library roots
 

@@ -205,10 +205,37 @@ Two things about the implementation are worth knowing when something looks wrong
   not spend a fresh slot. Deleting a lane's directory (`docker compose down -v`, or removing
   `<base-dir>-<n>`) forfeits that slot's identity.
 
+## Operations and troubleshooting
+
+**"The queue is not moving and the wrapper says it cannot serve."** The page names the cause
+above the queue. Two of those causes are Apple-side and not the hub's to fix:
+*Device limit reached* means the account's ten device slots are used — remove one in Apple Music
+(Account → Manage Devices), then press **Start**. *Disabled or locked account* has to be resolved
+at appleid.apple.com before Start can help. The lane card shows that lane's device id, which is
+the only string that identifies it in Apple's own device list. Lane 0 derives its id from the
+account and has no `hub-device-id` file; the other lanes keep theirs in
+`data/wrapper-data/wrapper-<n>/hub-device-id`, and deleting that file is what spends a fresh
+device slot on the next start.
+
+**"Why did a lane stop on its own?"** A device-limit or disabled-account death is confirmed by
+exactly one automatic restart and then latched — the hub does not keep retrying a cause that
+reproduces. The reason survives the process: the page shows it, and `/api/status` carries it as
+`wrapper.reason`, with `detail`. **Start** tries every lane again; the lane's own
+**Retry laneN** button retries just that one.
+
+**"A stop takes five minutes."** That is the drain, not a hang: in-flight rips get up to 300 s
+to finish, and the page is already offline while it runs, so the log is the only place that
+says anything — `shutting down: finishing in-flight downloads ... up to 300s`. Killing it early
+is safe; the next boot requeues rows that were interrupted mid-download.
+
+**"The queue reconnected after a restart."** Expected: `/queue` is a WebSocket and reconnects
+on its own. Closing the tab before a restart saves the shutdown up to 15 s, but an open tab no
+longer blocks it.
+
 ## Development
 
 ```bash
-cd hub && uv run pytest -v          # ~775 tests; `--collect-only -q` counts
+cd hub && uv run pytest -v          # ~860 tests; `--collect-only -q` counts
 ```
 
 `hub/` is the only code here we own. `AppleMusicDecrypt/` and `wrapper/` are upstream projects
