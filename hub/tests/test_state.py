@@ -39,6 +39,7 @@ DECLARED = frozenset(
         "leaves",
         "loop",
         "pending_2fa",
+        "progress_seen",
         "queue_paused",
         "recent_log",
         "ripper",

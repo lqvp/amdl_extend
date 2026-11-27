@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sys
+import time
 
 import httpx
 
@@ -44,6 +45,24 @@ from hub.wrapper_supervisor import Readiness, observe_readiness
 #: and cancelled in the same breath is noticed promptly, long enough that an idle hub is not
 #: waking 2,000 times a second to query an empty table.
 IDLE_POLL_SECONDS = 0.5
+
+#: How long "the wrapper can serve" has to hold before **parked** jobs are released. A wrapper
+#: that is mid-restart reports `serving` for a moment before it dies again -- and every such
+#: blip used to requeue every parked row at once, so a crashing lane produced a burst of claims
+#: that all failed against it. Two seconds is past the supervisor's 0.5 s restart backoff plus
+#: its ready poll, so a real recovery is not delayed in any way a user notices, and a flap is
+#: not mistaken for one. A newly queued job is still claimed at once: it was queued by the
+#: user, and the next tick re-probes before claiming it.
+RESUME_STABLE_SECONDS = 2.0
+
+#: **Progress is sampled at 10 Hz per rip and the row does not need 10 Hz.** Every `Progress`
+#: reading used to be one autocommit UPDATE plus one full-row WebSocket frame; with four
+#: workers that is ~40 writes and ~40 frames a second for numbers a reader cannot resolve.
+#: A write is now skipped when the fraction has moved less than a percent *and* the last write
+#: is younger than this, which keeps a moving bar smooth (two updates a second) and cuts the
+#: steady-state write rate by roughly five times. The terminal mark always writes.
+PROGRESS_MIN_INTERVAL = 0.5
+PROGRESS_MIN_FRACTION = 0.01
 
 #: How long to wait before re-probing the wrapper while something is queued but the wrapper
 #: cannot serve it.
@@ -372,7 +391,7 @@ async def _wait_for_wrapper_loss(supervisor) -> Readiness:
     if callable(wait_until_unavailable):
         while True:
             readiness = await wait_until_unavailable()
-            if readiness.kind in {"down", "unreachable"}:
+            if readiness.kind in {"down", "unreachable", "fatal"}:
                 return readiness
             # An adopted supervisor may report `no-account` immediately. Give the RPC time to
             # finish before probing it again rather than spinning on the unchanged status.
@@ -382,7 +401,7 @@ async def _wait_for_wrapper_loss(supervisor) -> Readiness:
     # process-exit signal. Probe those adapters while a job is active.
     while True:
         readiness = await observe_readiness(supervisor)
-        if readiness.kind in {"down", "unreachable"}:
+        if readiness.kind in {"down", "unreachable", "fatal"}:
             return readiness
         await asyncio.sleep(WRAPPER_GUARD_POLL_SECONDS)
 
@@ -599,6 +618,11 @@ def _park_reason_from_readiness(readiness: Readiness) -> tuple[str | None, str]:
         return "unreachable", readiness.detail
     if readiness.kind == "no-account":
         return "no-account", ""
+    if readiness.kind == "fatal":
+        # A different way out from `unavailable`: the wrapper is not coming back on its own,
+        # and the operator has an Apple-side action to take. The retained failure text is the
+        # only useful detail, so it is carried here rather than dropped.
+        return "fatal", readiness.detail
     return "unavailable", ""
 
 
@@ -631,6 +655,11 @@ PARK_MESSAGES = {
         "so it is not known what the wrapper was doing: {detail} The download itself ended "
         "with {exc} The wrapper may well be fine; this resumes on its own as soon as the "
         "check succeeds again."
+    ),
+    "fatal": (
+        "the wrapper cannot serve until an Apple-side account condition is cleared: {detail} "
+        "The download itself ended with {exc} This resumes after that is fixed and Start is "
+        "pressed on the queue page."
     ),
 }
 
@@ -681,6 +710,23 @@ def _apply_progress(state: HubState, job_id: int, progress: Progress) -> None:
     displaying as running, with no user action able to clear it. `JobStore.mark` refuses the
     transition now, and this is the half that turns the refusal into a discarded reading.
     """
+    now = time.monotonic()
+    last = state.progress_seen.get(job_id)
+    if (
+        last is not None
+        and progress.fraction is not None
+        and last[0] is not None
+        and now - last[1] < PROGRESS_MIN_INTERVAL
+        and abs(progress.fraction - last[0]) < PROGRESS_MIN_FRACTION
+    ):
+        # Not a lost reading: the next tick writes a fresher one, and the terminal mark is
+        # unconditional. This is the coalescing that keeps the DB and the socket quiet.
+        return
+    state.progress_seen[job_id] = (progress.fraction, now)
+    if len(state.progress_seen) > 1024:
+        # Rows deleted through the API never reach `_mark`, so the table is bounded rather
+        # than exact. Clearing only means the next reading writes; it cannot lose one.
+        state.progress_seen.clear()
     try:
         state.jobs.mark(
             job_id,
@@ -855,6 +901,8 @@ def _mark(state: HubState, job: Job, status: JobStatus, **fields: object) -> Non
     showing a download that finished seconds ago as still running.
     """
     state.jobs.mark(job.id, status, **fields)
+    if status not in {"running"}:
+        state.progress_seen.pop(job.id, None)
     _publish_job(state, job.id)
 
 
@@ -879,6 +927,13 @@ async def scheduler_loop(state: HubState) -> None:
     every job with an error about `/key`.
     """
     announced: str | None = None
+    loop = asyncio.get_running_loop()
+    #: When the current uninterrupted stretch of "the wrapper can serve" began. Anything
+    #: already running when the loop starts is treated as stable: the boot state is not a
+    #: flap, and delaying the first claim of a working hub would be a cost with no evidence
+    #: behind it. Reset to `None` by an unready observation, and a fresh stretch then has to
+    #: last `RESUME_STABLE_SECONDS` -- see that constant for the crash loop this prevents.
+    ready_since: float | None = loop.time() - RESUME_STABLE_SECONDS
     while not state.stopping.is_set():
         if state.queue_paused:
             await _sleep_or_stop(state, IDLE_POLL_SECONDS)
@@ -916,6 +971,7 @@ async def scheduler_loop(state: HubState) -> None:
         problem = await _wrapper_problem(state)
         state.cached_problem = problem
         if problem is not None:
+            ready_since = None
             if problem != announced:
                 announced = problem
                 state.broker.publish(
@@ -956,7 +1012,20 @@ async def scheduler_loop(state: HubState) -> None:
         # The login path also calls `resume_waiting()` itself, for the case where a user logs
         # in and the loop is not running (`autostart=False`, a one-shot script). Whichever
         # gets there first does the work; the other finds nothing and returns 0.
-        resumed = state.jobs.resume_waiting()
+        # **Hysteresis on the release, never on a claim.** The storm is `resume_waiting`:
+        # it moves *every* parked row at once, and a wrapper that is mid-restart is observed
+        # `serving` for a moment before it dies again -- one such blip produced a burst of
+        # claims that all failed against the lane that was about to disappear. A `queued` row
+        # is different: it was queued by the user, the next tick re-probes before claiming it,
+        # and a failed rip is parked rather than lost. So only the release waits for the
+        # uninterrupted stretch, and a job the user just submitted is claimed at once -- which
+        # is also what keeps "recovery releases the parked row" measurable in a test.
+        now = loop.time()
+        if ready_since is None:
+            ready_since = now
+        stable = now - ready_since >= RESUME_STABLE_SECONDS
+
+        resumed = state.jobs.resume_waiting() if stable else 0
         if resumed:
             publish_log(state, f"the wrapper is serving again; {resumed} parked job(s) requeued")
 

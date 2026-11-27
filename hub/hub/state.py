@@ -114,6 +114,16 @@ class HubState:
     queue_paused: bool = False
     """When true, workers stop before their next claim; already-claimed rips finish."""
 
+    progress_seen: dict[int, tuple[float | None, float]] = field(default_factory=dict)
+    """`job id -> (last fraction written, monotonic time)` for the progress coalescing.
+
+    The seam samples each rip at 10 Hz; writing and publishing every reading cost ~40
+    autocommit UPDATEs and ~40 full-row WebSocket frames a second with four workers, for
+    numbers a progress bar cannot resolve. `hub.scheduler._apply_progress` consults this and
+    skips a redundant write; terminal marks delete their entry. It is process-local and
+    disposable -- an empty table just means the next reading writes."""
+
+
     startup_error: str | None = None
     """The supervisor's verbatim start failure, kept until a start succeeds; the
     dashboard answers "not running" with it. Written by `hub.app` and `hub.api.wrapper`."""

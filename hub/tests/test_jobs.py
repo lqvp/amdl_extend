@@ -49,6 +49,7 @@ from hub.jobs import (
     JobNotFound,
     JobStore,
     Leaf,
+    Progress,
 )
 
 # --- the first tests, verbatim ------------------------------------------------
@@ -1810,3 +1811,108 @@ def test_delete_pending_frees_the_dedupe_slot(tmp_path):
     store.create_batch("u", "album", [leaf("1")], force=False)
     store.delete_pending()
     assert len(store.create_batch("u", "album", [leaf("1")], force=False).created) == 1
+
+
+def test_recover_interrupted_requeues_rows_a_kill_left_running(tmp_path):
+    """A `running` row with no process behind it has no other way out.
+
+    `claim_next` only takes `queued`, and `retry` refuses `running` because a live transfer
+    must not be duplicated -- so a `docker kill` mid-rip used to leave a row that displayed
+    as a download still going, for ever. The sweep moves it to `waiting`, the status the
+    scheduler already releases, and clears the run's own bookkeeping.
+    """
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    try:
+        store.create_batch(
+            "https://music.apple.com/jp/album/x/1",
+            "album",
+            [
+                Leaf(
+                    adam_id="1",
+                    title="t",
+                    album_name="A",
+                    artist_name="X",
+                    codec="alac",
+                    language="ja",
+                    url="https://music.apple.com/jp/album/x/1",
+                    storefront="jp",
+                )
+            ],
+            force=False,
+        )
+        claimed = store.claim_next()
+        assert claimed is not None
+        assert claimed.status == "running"
+        store.mark(claimed.id, "running", progress=0.5, bytes_done=10, bytes_total=20)
+
+        assert store.recover_interrupted() == 1
+        row = store.get(claimed.id)
+        assert row.status == "waiting"
+        assert row.started_at is None
+        assert row.progress is None
+        assert row.bytes_done is None
+        assert row.bytes_total is None
+        assert store.recover_interrupted() == 0, "a second sweep must not touch a live run"
+    finally:
+        store.close()
+
+
+def test_progress_is_coalesced_but_a_real_move_always_writes(tmp_path):
+    """10 Hz per rip is not what the row or the page needs; a moving bar is still smooth.
+
+    The seam samples every 0.1 s, and each reading used to be one autocommit UPDATE plus one
+    full-row WebSocket frame. This is the coalescing rule in `_apply_progress`: a reading is
+    dropped only when it is both tiny (under a percent) and recent, so the steady state is
+    ~2 Hz and a percent-sized jump is never lost.
+    """
+    from types import SimpleNamespace
+
+    from hub.scheduler import _apply_progress
+
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    try:
+        store.create_batch(
+            "https://music.apple.com/jp/album/x/1",
+            "album",
+            [
+                Leaf(
+                    adam_id="1",
+                    title="t",
+                    album_name="A",
+                    artist_name="X",
+                    codec="alac",
+                    language="ja",
+                    url="https://music.apple.com/jp/album/x/1",
+                    storefront="jp",
+                )
+            ],
+            force=False,
+        )
+        claimed = store.claim_next()
+        assert claimed is not None
+
+        published: list[dict] = []
+
+        class _Broker:
+            def publish(self, _channel: str, data: dict) -> None:
+                published.append(data)
+
+        state = SimpleNamespace(
+            jobs=store, broker=_Broker(), progress_seen={}, ripping_adam_ids={}
+        )
+
+        _apply_progress(state, claimed.id, Progress(bytes_done=300, bytes_total=1000, fraction=0.30))
+        assert store.get(claimed.id).bytes_done == 300
+
+        frames = len(published)
+        # Same fraction-ish, within the interval: coalesced, no write and no frame.
+        _apply_progress(state, claimed.id, Progress(bytes_done=301, bytes_total=1000, fraction=0.301))
+        assert store.get(claimed.id).bytes_done == 300
+        assert len(published) == frames
+
+        # A percent-sized move is written even inside the interval: the bar cannot freeze.
+        _apply_progress(state, claimed.id, Progress(bytes_done=600, bytes_total=1000, fraction=0.60))
+        assert store.get(claimed.id).bytes_done == 600
+        assert len(published) == frames + 1
+    finally:
+        store.close()
