@@ -35,7 +35,8 @@ from __future__ import annotations
 import json
 import random
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 
 import httpx
 
@@ -49,6 +50,52 @@ AFFINITY_TTL_SECONDS = 30 * 60.0
 ROUTED_PATHS = frozenset({"/m3u8", "/key", "/lyrics", "/webplayback", "/license"})
 
 ENVELOPE_OK = '{"code":0,"msg":"SUCCESS","data":%s}'
+
+#: The vendor client's own terminal marker. `src/wrapper.py::_retry_policy` retries every
+#: `WrapperError` unless its message contains this substring (`_retry_unless_terminal`, and the
+#: user-facing reason is at `src/wrapper.py:60-90`). A router refusal is delivered inside a
+#: 200 envelope, so `wrapper.py` turns its `msg` into the `WrapperError` message -- which makes
+#: the message string the **only** channel this protocol offers for "do not retry".
+#:
+#: Used narrowly, and only when every lane's observed state really is `no-account`: that state
+#: needs a login and no amount of waiting will clear it. A `down`/`unreachable` lane is
+#: transient (the supervisor restarts in 0.5 s), so its refusal stays retryable.
+TERMINAL_MARKER = "no such account"
+
+
+@dataclass(frozen=True, slots=True)
+class ReadinessView:
+    """What the app observed about every lane, for one routed request.
+
+    `ports` is the serving subset the router may use; `states` keeps every lane's verdict
+    (including the excluded ones) so a refusal can say *why* -- "lane0=down, lane1=no-account"
+    is the sentence that turns a generic failure into an actionable one. A bare list is still
+    accepted by `create_router_app` for the tests that only care about the set.
+    """
+
+    ports: list[int]
+    states: Mapping[int, str]
+
+    def refusal(self, path: str) -> str:
+        """The sentence `LaneUnavailable` carries for this view.
+
+        Only an all-`no-account` set is terminal for the vendor client. Everything else keeps
+        the retryable wording, because a lane that is restarting will usually be back before
+        the client's own first retry.
+        """
+        if not self.states:
+            return f"no wrapper lane can serve {path}: none is ready"
+        detail = ", ".join(f"{port}={kind}" for port, kind in self.states.items())
+        if all(kind == "no-account" for kind in self.states.values()):
+            return (
+                f"no such account: no Apple account is logged in on any wrapper lane, so "
+                f"{path} cannot be served. Log in on the queue page and the hub will resume "
+                f"the job ({detail})."
+            )
+        return (
+            f"no wrapper lane can serve {path}: no lane is ready ({detail}). The hub parks "
+            f"the job and retries it when a lane can serve."
+        )
 
 
 class LaneRouter:
@@ -101,6 +148,23 @@ class LaneRouter:
         random.shuffle(rest)
         return ([preferred] if preferred is not None else []) + rest
 
+    def _reserve(self, key: str, available: list[int], now: float) -> int:
+        """Pick this track's lane and remember it *before* the request is sent.
+
+        `remember`-on-success is a race under concurrency, and the client issues the calls for
+        one track together: `/m3u8`, `/lyrics` and `/key` can all be in flight at once. With
+        only a success cache, two of those calls choose independently, land on different lanes,
+        and the last success re-points the track -- the split the module's docstring calls the
+        worst failure. Reserving at choice time makes the choice atomic in the event loop, so
+        every call for one `adamId` sees the same lane.
+        """
+        preferred = self._preferred(key, available, now)
+        if preferred is not None:
+            return preferred
+        first = self.choose(key, available, now=now)[0]
+        self._affinity[key] = (first, now + AFFINITY_TTL_SECONDS)
+        return first
+
     def remember(self, key: str, port: int, *, now: float | None = None) -> None:
         now = time.monotonic() if now is None else now
         self._affinity[key] = (port, now + AFFINITY_TTL_SECONDS)
@@ -117,6 +181,7 @@ class LaneRouter:
         body: bytes | None,
         key: str,
         available: list[int] | None = None,
+        refusal: str | None = None,
     ) -> tuple[int, bytes, str]:
         """Try each lane in turn; return the first answer that is not a lane failure.
 
@@ -143,7 +208,11 @@ class LaneRouter:
         # has no readiness view (a unit test).
         ports = list(available) if available is not None else self.lane_ports()
         if not ports:
-            raise LaneUnavailable(f"no wrapper lane can serve {path}: none is ready")
+            raise LaneUnavailable(
+                refusal or f"no wrapper lane can serve {path}: none is ready"
+            )
+        # Reserved before the first await, so concurrent calls for one track agree.
+        self._reserve(key, ports, time.monotonic())
         last_answer: tuple[int, bytes, str] | None = None
         last_error: Exception | None = None
         tried: set[int] = set()
@@ -186,6 +255,9 @@ class LaneRouter:
                 continue
             self.remember(key, port)
             return answer
+        # Nothing served, so the reservation made above is only a guess that was wrong.
+        # Leaving it would pin the next attempt to a lane that has just failed.
+        self.forget(key)
         if last_answer is not None:
             return last_answer
         raise LaneUnavailable(
@@ -228,8 +300,21 @@ def create_router_app(router: LaneRouter, *, ready_ports):
     from starlette.responses import JSONResponse, Response
     from starlette.routing import Route
 
+    async def _ready_view() -> ReadinessView:
+        """Normalise the app's probe result.
+
+        A `WrapperPool` deployment passes a `ReadinessView` because a refusal needs the
+        excluded lanes' states to be actionable; the unit tests pass a bare list of ports,
+        which still describes a valid "all serving" view.
+        """
+        value = await ready_ports()
+        if isinstance(value, ReadinessView):
+            return value
+        ports = list(value)
+        return ReadinessView(ports=ports, states={port: "serving" for port in ports})
+
     async def status(request: Request) -> Response:
-        ports = await ready_ports()
+        ports = (await _ready_view()).ports
         regions: list[str] = []
         answered = False
         for port in ports:
@@ -280,14 +365,15 @@ def create_router_app(router: LaneRouter, *, ready_ports):
         try:
             # The ready lanes, per request: a lane can finish logging in, or lose its account,
             # at any moment, and a cached list would keep sending tracks to it either way.
-            ports = await ready_ports()
+            view = await _ready_view()
             status_code, content, content_type = await router.forward(
                 request.method,
                 path,
                 params=params,
                 body=body,
                 key=str(key),
-                available=ports,
+                available=view.ports,
+                refusal=view.refusal(path),
             )
         except LaneUnavailable as exc:
             return JSONResponse({"code": -1, "msg": str(exc), "data": None})

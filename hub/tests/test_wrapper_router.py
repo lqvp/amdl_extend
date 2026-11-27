@@ -16,6 +16,9 @@ which ports were asked is enough to say what the router actually did.
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
+
 import httpx
 import pytest
 
@@ -598,10 +601,12 @@ async def test_the_asgi_route_hands_the_ready_set_to_the_router():
     `ready_ports` callback the lifespan builds.
     """
     router = _router((LANE_A, LANE_B))
-    seen: list[list[int] | None] = []
+    seen: list[tuple[list[int] | None, str | None]] = []
 
-    async def recorder(method, path, *, params, body, key, available=None):
-        seen.append(available)
+    async def recorder(method, path, *, params, body, key, available=None, refusal=None):
+        # The refusal is the *reason* half of the same hand-off: a list of ports alone cannot
+        # tell the vendor client "this is a login problem, do not retry eight times".
+        seen.append((available, refusal))
         return 200, OK_BODY, JSON
 
     router.forward = recorder
@@ -613,7 +618,81 @@ async def test_the_asgi_route_hands_the_ready_set_to_the_router():
     response = await _call(app, f"/m3u8?adamId={TRACK}")
 
     assert response.status_code == 200
-    assert seen == [[LANE_A]], (
+    assert [ports for ports, _refusal in seen] == [[LANE_A]], (
         "the routed handler forwarded without the readiness-filtered list, so the router was "
         "free to choose a lane that is up but has no account -- the live failure"
     )
+
+
+async def test_concurrent_calls_for_one_track_stay_on_one_lane():
+    """The reservation, not the success cache, is what keeps a track on one device.
+
+    `remember`-on-success is a race when the client issues `/m3u8`, `/lyrics` and `/key`
+    together: with only that cache, two calls choose independently and the last success
+    re-points the track -- the split this module calls the worst failure. A blocked client
+    makes the interleaving deterministic, and twenty rounds make a lucky shuffle impossible.
+    """
+    for _ in range(20):
+        router = _router((LANE_A, LANE_B))
+
+        class _Blocking:
+            def __init__(self) -> None:
+                self.asked: list[int] = []
+
+            async def request(self, method, url, *, params=None, content=None):
+                # The delay is inside the request, *after* the choice: without the
+                # reservation the second call reaches `choose` during this await.
+                self.asked.append(_port_of(url))
+                await asyncio.sleep(0.01)
+                return httpx.Response(
+                    200, json={"code": 0, "msg": "SUCCESS", "data": {}}
+                )
+
+        client = _Blocking()
+        router._client = client  # type: ignore[assignment]
+        await asyncio.gather(
+            router.forward(
+                "GET", "/m3u8", params={"adamId": TRACK}, body=None, key=TRACK,
+                available=[LANE_A, LANE_B],
+            ),
+            router.forward(
+                "GET", "/lyrics", params={"adamId": TRACK}, body=None, key=TRACK,
+                available=[LANE_A, LANE_B],
+            ),
+        )
+        assert len(set(client.asked)) == 1, client.asked
+
+
+def test_an_all_no_account_refusal_is_terminal_for_the_vendor_client():
+    """The vendor retries a `WrapperError` eight times unless the message names the account.
+
+    There is no status code or header the client offers for "do not retry", so the message is
+    the only channel. It is used only when every observed lane really is `no-account`: a
+    `down`/`unreachable` lane is transient (the supervisor restarts in half a second), so its
+    refusal has to stay retryable.
+    """
+    terminal = wrapper_router.ReadinessView(
+        ports=[], states={LANE_A: "no-account", LANE_B: "no-account"}
+    ).refusal("/key")
+    assert wrapper_router.TERMINAL_MARKER in terminal
+    assert "log in" in terminal.lower()
+
+    for kind in ("down", "unreachable", "fatal", "serving"):
+        retryable = wrapper_router.ReadinessView(
+            ports=[], states={LANE_A: kind}
+        ).refusal("/key")
+        assert wrapper_router.TERMINAL_MARKER not in retryable, kind
+
+
+def test_the_terminal_marker_still_matches_the_vendors_predicate():
+    """A re-pin that renames the marker has to fail here, not in a retry storm.
+
+    The marker is the vendor's own substring (`src/wrapper.py`), so it is a contract with the
+    tree the Dockerfile pins. Reading the vendored file keeps the two in step; on a fresh
+    clone without the tree, there is nothing to compare and the test skips.
+    """
+    vendor = Path(__file__).resolve().parents[2] / "AppleMusicDecrypt" / "src" / "wrapper.py"
+    if not vendor.exists():
+        pytest.skip("the vendor tree is not checked out")
+    text = vendor.read_text(encoding="utf-8")
+    assert wrapper_router.TERMINAL_MARKER in text
