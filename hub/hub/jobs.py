@@ -796,6 +796,41 @@ class JobStore:
             "UPDATE job SET status = 'queued' WHERE status = 'waiting'"
         ).rowcount
 
+    def switch_codec(self, job_id: int, codec: str) -> None:
+        """Requeue a *running* job under another codec, for the availability fallback.
+
+        The caller is the scheduler, which has just seen this job's rip fail because the
+        requested codec was not in the track's playlist and has established that the track
+        exists in the legacy `.m4p` rendition instead. Only a `running` row moves: a
+        `queued`/`waiting` row will run as it is, and reviving a terminal row is the
+        transition `mark` refuses -- doing it here would be a second implementation of that
+        rule.
+
+        The active `(adam_id, codec)` index still applies, so switching to a codec another
+        active row already uses raises `sqlite3.IntegrityError` and leaves this row untouched.
+        That is the correct outcome -- the track is already queued that way -- and the caller
+        turns it into a skip rather than a duplicate download.
+
+        Raises `JobNotFound` for an unknown id and `IllegalTransition` when the row is not
+        `running`.
+        """
+        row = self._conn.execute(
+            "SELECT status FROM job WHERE id = ?", (job_id,)
+        ).fetchone()
+        if row is None:
+            raise JobNotFound(f"job {job_id} does not exist")
+        if row[0] != "running":
+            raise IllegalTransition(
+                f"job {job_id} is {row[0]!r}, not 'running'; a codec fallback is for the rip "
+                f"that just failed, not for a row the queue has not claimed"
+            )
+        self._conn.execute(
+            "UPDATE job SET codec = ?, status = 'queued', started_at = NULL, "
+            "progress = NULL, bytes_done = NULL, bytes_total = NULL, error = NULL "
+            "WHERE id = ?",
+            (codec, job_id),
+        )
+
     def recover_interrupted(self) -> int:
         """Requeue `running` rows left behind by a process that did not drain.
 

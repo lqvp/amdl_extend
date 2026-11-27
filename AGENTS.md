@@ -135,7 +135,7 @@ copy that the build ignores, so an edit made there cannot reach the image and
 cp .env.example .env && $EDITOR .env        # AMD_PASSWORD is required
 docker compose up -d --build
 docker compose logs -f amd-hub
-cd hub && uv run pytest -v                   # ~860 tests; `--collect-only -q` counts
+cd hub && uv run pytest -v                   # ~870 tests; `--collect-only -q` counts
 ```
 
 ### Verifying changes
@@ -268,6 +268,14 @@ waiting row carries (`PARK_MESSAGES` in `hub/hub/scheduler.py`).
   or a lane's own **Retry laneN** button, where `laneN` is that lane's `LaneSpec.id`.
   `/api/status`'s `wrapper` object and every `/api/wrapper/lanes` entry carry read-only `reason`
   (the machine key) and `detail`, plus `device_id` where that lane has an explicit one.
+- **A legacy-only track is retried once as `aac-legacy`.** Some tracks exist only in the
+  legacy `.m4p` rendition: the payload's `/m3u8` answers with a direct media URL, the client's
+  HLS path cannot parse it (and its own codec fallback re-reads the same URL), so the row used
+  to fail as "Audio codec 'alac' not found" even though the track is downloadable.
+  `RipperHost.stream_kind()` asks the wrapper which shape it is; on `legacy` the scheduler
+  requeues the same job once under `aac-legacy` (a different, Widevine path) and the row's
+  codec changes, so a fallback is visible rather than silent. An HLS answer or no answer does
+  not fall back. `AMD_CODEC_FALLBACK=0` makes it lossless-or-nothing.
 - **`no-account` is not a process fault.** The wrapper is up and answering `/status` with empty
   `regions`; log in to that lane. Its park reason says so and the row resumes after login.
 - **`down` / `unreachable` stay retryable.** They are the hub's view of a wrapper it cannot

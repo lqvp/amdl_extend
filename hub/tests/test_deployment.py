@@ -724,7 +724,7 @@ def _names_load_settings_reads() -> set[str]:
     # default, which is the whole point of the helper. Leaving it out would make the
     # deployment look like it sets a variable `load_settings` never reads -- which is
     # exactly the misspelling this reader exists to catch, aimed the other way.
-    helpers = {"_text", "_port", "_paths", "_required_paths", "_scope"}
+    helpers = {"_text", "_port", "_paths", "_required_paths", "_scope", "_flag"}
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue

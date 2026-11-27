@@ -1916,3 +1916,48 @@ def test_progress_is_coalesced_but_a_real_move_always_writes(tmp_path):
         assert len(published) == frames + 1
     finally:
         store.close()
+
+
+def test_switch_codec_requeues_only_the_running_row(tmp_path):
+    """The availability fallback's store operation: one running row, one new codec.
+
+    It must not revive a finished row -- that transition is `mark`'s to refuse, and a second
+    implementation here would be a way around it -- and it must clear the run's own
+    bookkeeping so the fallback does not inherit a progress bar or an error from the attempt
+    that failed.
+    """
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    try:
+        store.create_batch(
+            "https://music.apple.com/jp/album/x/1",
+            "album",
+            [
+                Leaf(
+                    adam_id="1", title="t", album_name="A", artist_name="X", codec="alac",
+                    language="ja", url="https://music.apple.com/jp/album/x/1", storefront="jp",
+                )
+            ],
+            force=False,
+        )
+        claimed = store.claim_next()
+        assert claimed is not None
+        store.mark(claimed.id, "running", progress=0.5, bytes_done=10, bytes_total=20,
+                   error="Audio codec 'alac' not found")
+
+        store.switch_codec(claimed.id, "aac-legacy")
+
+        row = store.get(claimed.id)
+        assert row.status == "queued"
+        assert row.codec == "aac-legacy"
+        assert row.started_at is None
+        assert row.progress is None and row.bytes_done is None and row.bytes_total is None
+        assert row.error is None
+
+        # A finished row is refused, not revived.
+        store.mark(claimed.id, "done")
+        with pytest.raises(IllegalTransition):
+            store.switch_codec(claimed.id, "aac")
+        with pytest.raises(JobNotFound):
+            store.switch_codec(9999, "aac")
+    finally:
+        store.close()

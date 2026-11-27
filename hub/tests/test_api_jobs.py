@@ -5603,3 +5603,91 @@ def test_a_retained_fatal_reason_outranks_the_generic_not_running_detail():
     plain = _wrapper_payload(_Plain(), Readiness(kind="down", regions=(), detail=""))
     assert plain["detail"] == NOT_RUNNING_DETAIL
     assert plain["reason"] is None
+
+
+# --- codec availability fallback -----------------------------------------
+
+
+_LEGACY_FAILURE = (
+    "rip_song did not finish for adam_id=1: it ended as FAILED and reported "
+    "Audio codec 'alac' not found. Note that the client's rip_song() reports failure by "
+    "returning rather than by raising."
+)
+
+
+async def test_a_legacy_only_track_is_retried_once_as_aac_legacy(
+    running, authed, settings, ripper, supervisor
+):
+    """The class the live run found: the track exists, but only as a legacy `.m4p`.
+
+    Its `/m3u8` is not an HLS master, so the client's HLS path (and its own codec fallback,
+    which re-reads the same URL) reports "Audio codec 'alac' not found". `aac-legacy` is a
+    different, Widevine-based path that can fetch it -- verified against the running
+    deployment. The row is requeued under that codec, visibly, and only once: a second
+    failure on the fallback codec is a real failure.
+    """
+    await supervisor.start()
+    ripper.stream_kind_value = "legacy"
+    ripper.rip_error = RipperHostError(_LEGACY_FAILURE)
+    await authed.post("/api/jobs", json={"urls": [ALBUM_URL], "codec": "alac"})
+
+    assert await running.state.run_one() is True
+
+    store = _store(settings)
+    job = store.get(1)
+    assert job.status == "queued", (
+        "the track was failed instead of retried through the legacy path"
+    )
+    assert job.codec == "aac-legacy"
+    assert job.error is None
+    assert ripper.stream_kind_calls == [job.adam_id]
+
+    # The fallback is one-shot: the same failure under aac-legacy is terminal.
+    ripper.rip_error = RipperHostError(
+        "rip_song did not finish for adam_id=1: it ended as FAILED and reported "
+        "Audio codec 'aac-legacy' not found."
+    )
+    assert await running.state.run_one() is True
+    job = store.get(1)
+    assert job.status == "failed"
+    assert job.codec == "aac-legacy"
+    assert len(ripper.stream_kind_calls) == 1, "a second fallback was considered"
+
+
+async def test_an_hls_track_with_a_missing_codec_is_not_retried_as_legacy(
+    running, authed, settings, ripper, supervisor
+):
+    """The probe, not the prose, decides: an HLS answer means no legacy rendition exists.
+
+    Retrying this class as `aac-legacy` would spend the client's eight retries on a track
+    whose playlist simply has none of the codecs the client can use.
+    """
+    await supervisor.start()
+    ripper.stream_kind_value = "hls"
+    ripper.rip_error = RipperHostError(_LEGACY_FAILURE)
+    await authed.post("/api/jobs", json={"urls": [ALBUM_URL], "codec": "alac"})
+
+    assert await running.state.run_one() is True
+
+    job = _store(settings).get(1)
+    assert job.status == "failed"
+    assert job.codec == "alac"
+    assert ripper.stream_kind_calls == [job.adam_id]
+
+
+async def test_the_legacy_fallback_can_be_switched_off(
+    running, authed, settings, ripper, supervisor
+):
+    """`AMD_CODEC_FALLBACK=0` is lossless-or-nothing, and it does not even probe."""
+    await supervisor.start()
+    running.state.settings.codec_fallback = False
+    ripper.stream_kind_value = "legacy"
+    ripper.rip_error = RipperHostError(_LEGACY_FAILURE)
+    await authed.post("/api/jobs", json={"urls": [ALBUM_URL], "codec": "alac"})
+
+    assert await running.state.run_one() is True
+
+    job = _store(settings).get(1)
+    assert job.status == "failed"
+    assert job.codec == "alac"
+    assert ripper.stream_kind_calls == [], "the fallback probed while switched off"

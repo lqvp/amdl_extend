@@ -202,6 +202,11 @@ class FakeRipper:
         self.reports: list[tuple[int, Progress]] = []
         #: When set, `run_song` reports progress up to this many bytes before returning.
         self.progress_up_to: int | None = None
+        #: What `stream_kind` answers, and which tracks were asked. `hls` is the ordinary
+        #: case; a test that models a legacy-only track sets `legacy`, and the call log makes
+        #: "was the fallback even considered" observable rather than inferred from the row.
+        self.stream_kind_value = "hls"
+        self.stream_kind_calls: list[str] = []
 
     @property
     def web_api(self):
@@ -285,6 +290,10 @@ class FakeRipper:
         handler = getattr(self, "on_progress", None)
         if handler is not None:
             handler(reading)
+
+    async def stream_kind(self, adam_id: str) -> str:
+        self.stream_kind_calls.append(adam_id)
+        return self.stream_kind_value
 
     async def wrapper_status(self) -> dict:
         return {"regions": ["jp"]}

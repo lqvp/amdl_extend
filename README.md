@@ -217,6 +217,16 @@ account and has no `hub-device-id` file; the other lanes keep theirs in
 `data/wrapper-data/wrapper-<n>/hub-device-id`, and deleting that file is what spends a fresh
 device slot on the next start.
 
+**"Audio codec 'alac' not found" / "Lossless audio does not exist".** The first is usually
+not an ALAC-availability problem. For some tracks the wrapper's `/m3u8` is a legacy `.m4p`
+media file rather than an HLS master, and the client's HLS path cannot read it (its own codec
+fallback re-reads the same URL, so it ends at "not found" too). With `AMD_CODEC_FALLBACK` on
+(the default), such a track is retried once as `aac-legacy`, which fetches it through the
+Widevine path; the row's codec changes to `aac-legacy`, so the fallback is visible. The other
+messages in that family are catalogue facts -- the track is not available in the storefront --
+and the queue carries the client's reason verbatim; re-queueing will not change them.
+`AMD_CODEC_FALLBACK=0` keeps lossless-or-nothing behaviour.
+
 **"Why did a lane stop on its own?"** A device-limit or disabled-account death is confirmed by
 exactly one automatic restart and then latched — the hub does not keep retrying a cause that
 reproduces. The reason survives the process: the page shows it, and `/api/status` carries it as
@@ -235,7 +245,7 @@ longer blocks it.
 ## Development
 
 ```bash
-cd hub && uv run pytest -v          # ~860 tests; `--collect-only -q` counts
+cd hub && uv run pytest -v          # ~870 tests; `--collect-only -q` counts
 ```
 
 `hub/` is the only code here we own. `AppleMusicDecrypt/` and `wrapper/` are upstream projects

@@ -188,3 +188,20 @@ def test_the_notification_sink_is_opt_in():
         }
     )
     assert set_.notify_webhook_url == "http://notify.test/hook"
+
+
+def test_codec_fallback_defaults_on_and_accepts_the_usual_spellings():
+    """The availability fallback is on by default, and `0` is how it is switched off.
+
+    A typo must not read as `False`: the operator would believe the fallback is working while
+    every legacy-only track keeps failing. `load_settings` is the only place that can say so
+    with the variable's name.
+    """
+    base = {"AMD_PASSWORD": "x", "AMD_LIBRARY_ROOTS": "/library"}
+    assert load_settings(base).codec_fallback is True
+    for raw in ("0", "false", "FALSE", "no", "off"):
+        assert load_settings({**base, "AMD_CODEC_FALLBACK": raw}).codec_fallback is False
+    for raw in ("1", "true", "Yes", "on"):
+        assert load_settings({**base, "AMD_CODEC_FALLBACK": raw}).codec_fallback is True
+    with pytest.raises(RuntimeError, match="AMD_CODEC_FALLBACK"):
+        load_settings({**base, "AMD_CODEC_FALLBACK": "flase"})

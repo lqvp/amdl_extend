@@ -77,6 +77,7 @@ import tomllib
 from collections.abc import Callable
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from hub.jobs import Leaf, Progress
 
@@ -187,6 +188,25 @@ def _status_value(name: str):
         return Status[name]
     except KeyError:
         return name
+
+
+def _explain_task_error(detail: str) -> str:
+    """Turn the vendor failures an operator cannot act on into sentences they can.
+
+    `task.error` is upstream's diagnosis and is carried verbatim wherever it is already
+    useful ("Audio codec 'alac' not found", "Lossless audio does not exist"). The exception
+    is a bug in `src/rip.py:278`: when the catalogue returned no `extendedAssetUrls`, the
+    attribute access raises `AttributeError`, and the row tells the reader about a Python
+    attribute instead of about the track. The underlying state is "this storefront has no
+    extended asset URLs for it", which is what the row should say. The original text is kept
+    in parentheses so a reader who knows the client can still see the raw failure.
+    """
+    if "enhancedHls" in detail and "NoneType" in detail:
+        return (
+            "the catalogue returned no extended asset URLs for this track, so it is not "
+            f"available in this storefront (client error: {detail})"
+        )
+    return detail
 
 
 class RipperHostError(RuntimeError):
@@ -707,6 +727,36 @@ class RipperHost:
             self._raise_unless_finished(leaf, task)
 
 
+    async def stream_kind(self, adam_id: str) -> str:
+        """What the wrapper's `/m3u8` answers with for one track.
+
+        `"hls"` for an HLS master playlist, `"legacy"` for a direct `.m4p` media file (the
+        Widevine-only rendition the client's HLS path cannot parse), `"none"` when the
+        payload has no URL for the track, and `"unknown"` for anything else.
+
+        **The extension is the whole signal.** The payload returns the legacy URL verbatim,
+        and fetching it to inspect the body would download megabytes to answer a routing
+        question. The two shapes were verified against the running deployment: a track that
+        rips has `/m3u8` (content-type `application/vnd.apple.mpegurl`), and one that failed
+        with "codec not found" has `.m4p` (`audio/x-m4p`, an MP4 body).
+
+        Used only on a failure path, by the scheduler's codec fallback, so an unreachable
+        wrapper here costs one request and no job state.
+        """
+        wrapper = self._require_wrapper()
+        try:
+            url = await wrapper.m3u8(adam_id)
+        except Exception:  # noqa: BLE001 - "no answer" is a valid observation here
+            return "none"
+        if not url:
+            return "none"
+        path = urlsplit(url).path.lower()
+        if path.endswith(".m3u8"):
+            return "hls"
+        if path.endswith(".m4p"):
+            return "legacy"
+        return "unknown"
+
     def _raise_unless_finished(self, leaf: Leaf, task) -> None:
         """Turn a `Task` that reports failure into a `RipperHostError`, or return.
 
@@ -725,7 +775,9 @@ class RipperHost:
 
         if task.status in (_status_value("DONE"), _status_value("ALREADY_EXIST")):
             return
-        detail = task.error or f"it ended as {task.status}"
+        detail = _explain_task_error(str(task.error) if task.error else "")
+        if not detail:
+            detail = f"it ended as {task.status}"
         raise RipperHostError(
             f"rip_song did not finish for adam_id={leaf.adam_id}: it ended as "
             f"{task.status} and reported {detail}. Note that the client's rip_song() "

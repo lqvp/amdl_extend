@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import sqlite3
 import sys
 import time
 
@@ -63,6 +64,17 @@ RESUME_STABLE_SECONDS = 2.0
 #: steady-state write rate by roughly five times. The terminal mark always writes.
 PROGRESS_MIN_INTERVAL = 0.5
 PROGRESS_MIN_FRACTION = 0.01
+
+#: The codec that can fetch the legacy `.m4p` rendition. The client's HLS path cannot use it
+#: (that is why the track failed as "codec not found"), but its `aac-legacy` path is a
+#: different, Widevine-based one that can. It is lossy, which is the trade the fallback makes
+#: and why `AMD_CODEC_FALLBACK=0` exists.
+LEGACY_FALLBACK_CODEC = "aac-legacy"
+
+#: The vendor task errors that are a *codec* question rather than a wrapper or catalogue one.
+#: The fallback still requires the observational signal from `RipperHost.stream_kind`, so this
+#: list only decides whether to ask; it never decides the answer.
+CODEC_FAILURE_MARKERS = ("Audio codec '", "Lossless audio does not exist")
 
 #: How long to wait before re-probing the wrapper while something is queued but the wrapper
 #: cannot serve it.
@@ -515,6 +527,10 @@ async def _execute(
             reason, detail = None, ""
         if reason is not None:
             _park_for(state, job, exc, reason, detail)
+        elif await _retry_with_legacy_codec(state, job, exc):
+            # The row is `queued` again under the fallback codec (or skipped as a duplicate);
+            # neither is a failure, so nothing more is written here.
+            return
         else:
             _mark(state, job, "failed", error=f"{type(exc).__name__}: {exc}")
         return
@@ -525,6 +541,71 @@ async def _execute(
         # including the parked and failed ones -- which is the whole point of the check.
         state.current_job = None
     _mark(state, job, "done")
+
+
+async def _retry_with_legacy_codec(state: HubState, job: Job, exc: Exception) -> bool:
+    """Retry a codec-unavailable track once through the legacy path, when it exists.
+
+    **The decision is observational, not prose-only.** `RipperHost.stream_kind` asks the
+    wrapper for this track's `/m3u8` and says whether the answer is an HLS master, a legacy
+    `.m4p` media file, or nothing. Only `legacy` falls back: an HLS answer without the codec
+    means the track has no rendition the client can use, and no answer means the catalogue
+    refused it -- retrying those as `aac-legacy` would only spend the client's eight retries
+    on a track that cannot download. The marker list above only decides whether it is worth
+    asking.
+
+    One fallback per job, and it is structural rather than counted: the row's codec becomes
+    `aac-legacy`, for which there is no further mapping. The leaf is dropped so `_leaf_for`
+    re-expands the parent under the new codec; the row keeps its place in the queue.
+
+    Returns `True` when the job has been dealt with (requeued, or skipped because another
+    active row already asks for that codec) and `False` when the caller should record the
+    original failure.
+    """
+    if not getattr(state.settings, "codec_fallback", False):
+        return False
+    if job.codec == LEGACY_FALLBACK_CODEC:
+        return False
+    if not isinstance(exc, RipperHostError):
+        return False
+    if not any(marker in str(exc) for marker in CODEC_FAILURE_MARKERS):
+        return False
+    probe = getattr(state.ripper, "stream_kind", None)
+    if probe is None:
+        return False
+    try:
+        kind = await probe(job.adam_id)
+    except Exception:  # noqa: BLE001 - a probe failure is not a fallback licence
+        return False
+    if kind != "legacy":
+        return False
+    try:
+        state.jobs.switch_codec(job.id, LEGACY_FALLBACK_CODEC)
+    except sqlite3.IntegrityError:
+        # Another active row for this track already asks for the fallback codec, so the
+        # download is already queued. Skipping this row is the honest outcome; failing it
+        # would show a second error for work that is about to happen.
+        _mark(
+            state,
+            job,
+            "skipped",
+            skip_reason=(
+                f"already queued as {LEGACY_FALLBACK_CODEC}: this track exists only in the "
+                f"legacy rendition, and another active row for it already asks for that codec"
+            ),
+        )
+        return True
+    except (JobNotFound, IllegalTransition):
+        return False
+    state.leaves.forget(job.id)
+    publish_log(
+        state,
+        f"job #{job.id}: {job.codec} is not available for this track (the wrapper returned "
+        f"a legacy media file, not an HLS playlist); retrying once as "
+        f"{LEGACY_FALLBACK_CODEC} (AAC)",
+    )
+    _publish_job(state, job.id)
+    return True
 
 
 def _park_for(

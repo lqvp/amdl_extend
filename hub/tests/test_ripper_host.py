@@ -1823,3 +1823,74 @@ async def test_a_rip_that_finishes_first_still_reports_nothing_and_does_not_hang
         f"a rip that reported nothing still waited {elapsed:.3f}s, so the sampler's "
         f"cancellation is not the fast path"
     )
+
+
+async def test_stream_kind_reads_the_extension_the_payload_returned(tmp_path):
+    """The fallback's one signal: `.m3u8` is HLS, `.m4p` is the legacy media file.
+
+    A wrong answer here sends a track down the wrong path -- either a lost download (legacy
+    not detected) or a slow, doomed retry (an unavailable track treated as legacy) -- so the
+    shapes are pinned one by one, including "the wrapper could not answer".
+    """
+
+    class _Client:
+        def __init__(self, answer):
+            self.answer = answer
+            self.asked: list[str] = []
+
+        async def m3u8(self, adam_id: str):
+            self.asked.append(adam_id)
+            if isinstance(self.answer, BaseException):
+                raise self.answer
+            return self.answer
+
+    host = RipperHost(tmp_path / "config.toml")
+    host._started = True
+    for answer, expected in (
+        ("https://cdn.example/a.m3u8?token=x", "hls"),
+        ("https://cdn.example/a.m4p?token=x", "legacy"),
+        ("https://cdn.example/a.m4a", "unknown"),
+        ("", "none"),
+        (None, "none"),
+        (RuntimeError("wrapper down"), "none"),
+    ):
+        client = _Client(answer)
+        host._wrapper = client
+        assert await host.stream_kind("1") == expected, answer
+        assert client.asked == ["1"]
+
+
+def test_the_enhanced_hls_crash_is_explained_as_storefront_availability():
+    """`src/rip.py:278`'s AttributeError says nothing an operator can act on.
+
+    The underlying state is "the catalogue returned no extended asset URLs", which is a
+    storefront-availability fact. The client's own words are kept in parentheses so the raw
+    failure is still visible, and unrelated errors are passed through untouched.
+    """
+    from hub.ripper_host import _explain_task_error
+
+    raw = "'NoneType' object has no attribute 'enhancedHls'"
+    explained = _explain_task_error(raw)
+    assert "extended asset URLs" in explained
+    assert raw in explained
+    assert _explain_task_error("Audio codec 'alac' not found") == "Audio codec 'alac' not found"
+
+
+def test_a_task_error_is_explained_on_its_way_into_the_job_message(tmp_path, monkeypatch):
+    """The helper above is on the path, not beside it: the row carries the explanation."""
+    from hub.ripper_host import RipperHostError
+
+    # The vendor tree is not on `sys.path` until the seam starts, and this test deliberately
+    # does not start it. `_status_value` is the only thing on this path that needs upstream;
+    # the comparison it feeds is the same one production makes.
+    monkeypatch.setattr("hub.ripper_host._status_value", lambda name: name)
+
+    class _Task:
+        status = "FAILED"
+        error = Exception("'NoneType' object has no attribute 'enhancedHls'")
+
+    host = RipperHost(tmp_path / "config.toml")
+    host._started = True
+    with pytest.raises(RipperHostError) as excinfo:
+        host._raise_unless_finished(LEAF, _Task())
+    assert "extended asset URLs" in str(excinfo.value)

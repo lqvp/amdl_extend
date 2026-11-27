@@ -97,12 +97,44 @@ class Settings(BaseModel):
     #: default: the hub has always been the kind of tool that waits to be looked at,
     #: and an operator who has not pointed it at anything must find it unchanged.
     notify_webhook_url: str = ""
+    #: Retry a track once as `aac-legacy` when its requested codec is unavailable *and* the
+    #: wrapper's `/m3u8` answers with a direct legacy media file rather than an HLS master.
+    #: That is a real library class -- the track exists, but only as the legacy rendition --
+    #: and without this it is failed as "codec not found". The retry changes the job's codec,
+    #: so the queue says "aac-legacy" and the quality is AAC, not the lossless codec asked
+    #: for. On by default because the alternative is losing the track; `0` restores
+    #: fail-only behaviour for an operator who wants lossless or nothing.
+    codec_fallback: bool = True
 
 
 def _text(env: Mapping[str, str], key: str, default: str) -> str:
     """An unset, empty, or whitespace-only variable falls back to the default."""
     value = env.get(key)
     return default if value is None or not value.strip() else value.strip()
+
+
+_TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
+_FALSE_WORDS = frozenset({"0", "false", "no", "off"})
+
+
+def _flag(env: Mapping[str, str], key: str, default: bool) -> bool:
+    """A boolean environment variable, with the spellings an operator will actually type.
+
+    Empty means "unset" and takes the default, matching `_text`. An unrecognised value is a
+    `RuntimeError` naming the variable rather than a silent `False`: `AMD_CODEC_FALLBACK=flase`
+    would otherwise turn the feature off while the operator believes it is on.
+    """
+    raw = env.get(key)
+    if raw is None or not raw.strip():
+        return default
+    value = raw.strip().lower()
+    if value in _TRUE_WORDS:
+        return True
+    if value in _FALSE_WORDS:
+        return False
+    raise RuntimeError(
+        f"{key} must be one of 1/0, true/false, yes/no or on/off, got {raw!r}"
+    )
 
 
 def _port(env: Mapping[str, str], key: str, default: int) -> int:
@@ -303,4 +335,5 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         db_path=Path(_text(source, "AMD_DB_PATH", str(DEFAULT_DB_PATH))),
         session_secret=_session_secret(source),
         notify_webhook_url=_text(source, "AMD_NOTIFY_WEBHOOK_URL", ""),
+        codec_fallback=_flag(source, "AMD_CODEC_FALLBACK", True),
     )
