@@ -837,6 +837,32 @@ button.group-toggle:hover { color: var(--text); border-color: var(--line); filte
 .log-tools { display: inline-flex; gap: var(--sp-2); }
 .log-tools button { padding: 0.15rem 0.6rem; min-height: 1.9rem; font-size: var(--text-xs); }
 
+/* -- a retained Apple-side failure -----------------------------------------
+ *
+ * The state a device limit or a disabled account leaves behind is different from "not
+ * running": it has a named cause, the fix is outside this page, and the queue will not move
+ * until it is fixed. The badge carries the cause, the lane's device id is the only string
+ * that identifies it in Apple's own device list, and the queue's own line repeats the
+ * headline where a reader is looking when nothing is happening.
+ */
+.lane-device { margin: 0 0 var(--sp-1); }
+.lane-device code { font-family: var(--font-mono); font-size: var(--text-xs); }
+.wrapper-alert { border-left: 3px solid var(--bad); padding-left: var(--sp-3); }
+.wrapper-alert strong { display: block; margin-bottom: var(--sp-1); }
+.queue-blocked {
+  margin: 0 0 var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  border-left: 3px solid var(--warn);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-size: var(--text-sm);
+}
+.queue-blocked.fatal { border-left-color: var(--bad); }
+.queue-blocked strong { margin-right: var(--sp-1); }
+.queue-blocked a { white-space: nowrap; }
+#health-banner .health-headline { margin-right: var(--sp-1); }
+#health-banner a { color: var(--accent-ink); font-weight: 600; }
+
 /* Below ~44rem the enqueue line runs out of room, and a flex row that runs out leaves
  * whatever still fits at the end of one line -- which is how `Language` came to sit on its
  * own with its input beneath it, naming a control that is not next to it. A grid keeps a

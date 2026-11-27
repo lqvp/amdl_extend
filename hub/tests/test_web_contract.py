@@ -1489,3 +1489,76 @@ async def test_the_lane_page_never_renders_what_was_typed_into_it(tmp_path, ripp
         assert inputs, f"no input carries {name}"
         for tag in inputs:
             assert "value=" not in tag, f"{name} has a value attribute the server could fill"
+
+
+async def test_a_retained_device_limit_is_visible_where_the_queue_is(
+    authed, supervisor
+):
+    """The reported symptom, pinned: a lane down for a *named* reason must say so at the queue.
+
+    The operator's screenshot was a page whose queue simply did not move, with the reason in a
+    collapsed card below three other sections -- and the generic sentence pointed at a log that
+    a 20-minute retry storm had already evicted. The queue line, the card's own branch, and the
+    banner's reason key all have to agree about the cause.
+    """
+    from hub.wrapper_supervisor import WrapperFailure
+
+    supervisor.failure = WrapperFailure(
+        kind="device-limit",
+        line="2026-11-27 [INFO ] dialogHandler: {title: Device limit reached ...}",
+        at=1.0,
+        exit_code=1,
+    )
+    supervisor.failure_detail = (
+        "Apple's device limit for this account has been reached: the wrapper said "
+        "'Device limit reached'. Restarting cannot free an Apple device slot, so it was not "
+        "restarted again. This lane's device id is 0123456789abcdef. To fix it, open Apple "
+        "Music on a computer, go to Account > Account Settings > Manage Devices, remove a "
+        "device this deployment no longer uses, then press Start."
+    )
+
+    body = _html_of(await authed.get("/queue"))
+
+    assert 'data-reason="device-limit"' in body
+    assert "Apple device limit reached" in body
+    assert "Restarting does not clear this" in body
+    assert "Retry anyway" in body
+    assert 'class="queue-blocked fatal"' in body
+    assert "Manage Devices" in body
+    # Not the generic sentence the operator was stuck with.
+    assert "no wrapper is running. Start it from this page" not in body
+
+    script = (WEB / "static/app.js").read_text(encoding="utf-8")
+    assert 'w.reason === "device-limit"' in script
+    assert 'w.reason === "account-disabled"' in script
+
+
+async def test_a_lane_reports_the_device_id_apple_will_show(tmp_path, ripper):
+    """A device-limit instruction is unusable without the id of the lane it is about.
+
+    Apple's device list shows the model string for every lane and nothing that distinguishes
+    two of them. The generated Android id is the one field that does, so the page has to print
+    it -- next to the lane's failure, not behind a port number.
+    """
+    from hub.wrapper_supervisor import WrapperFailure
+
+    app, pool = _pool_app(tmp_path, lanes=2, ripper=ripper)
+    lane = pool.lanes[1]
+    lane.device_id = "0123456789abcdef"
+    lane.failure = WrapperFailure(
+        kind="device-limit", line="dialogHandler: {title: Device limit reached ...}", at=1.0
+    )
+    lane.failure_detail = (
+        "Apple's device limit for this account has been reached. This lane's device id is "
+        "0123456789abcdef."
+    )
+    async with _lane_client(app) as http:
+        body = _html_of(await http.get("/queue"))
+
+    assert "0123456789abcdef" in body
+    assert "device id" in body
+    assert "Apple device limit reached" in body
+    assert 'data-action="lane-start"' in body, "the retry has to name the lane it retries"
+    assert "Retry lane1" in body
+    script = (WEB / "static/app.js").read_text(encoding="utf-8")
+    assert '"/api/wrapper/lanes/" + target.dataset.laneIndex + "/start"' in script

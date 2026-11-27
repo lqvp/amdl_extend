@@ -27,6 +27,12 @@
 {% block title %}Queue &middot; amd-hub{% endblock %}
 
 {% block content %}
+{#- The machine keys the status contract reports, spelled once. The template renders the
+    label; `app.js` does the same for the banner, and neither re-derives the other's wording
+    from prose in `detail`. -#}
+{% set reason_labels = {
+     'device-limit': 'Apple device limit reached',
+     'account-disabled': 'Apple account disabled' } %}
 <section class="card enqueue-card">
   <div class="section-heading">
     <div>
@@ -110,17 +116,34 @@
         {% if lane.index == ripping_lane %}<span class="pill">primary</span>{% endif %}
         {% if lane.ready %}
           <span class="summary-state ok">serving{% if lane.regions %} &middot; {{ lane.regions | join(', ') }}{% endif %}</span>
+        {% elif lane.reason %}
+          <span class="summary-state bad reason-{{ lane.reason }}">{{ reason_labels.get(lane.reason, lane.reason) }}</span>
         {% elif lane.problem == 'no-account' %}
           <span class="summary-state bad">no Apple account</span>
         {% else %}
           <span class="summary-state bad">not serving</span>
         {% endif %}
       </p>
+      {% if lane.device_id %}
+        {#- Apple's device list shows a model name for every lane, so this id is the only
+            string that tells an operator which row in *that* list is this lane. It belongs
+            beside the failure, not hidden behind a port number. -#}
+        <p class="lane-device muted small">device id <code>{{ lane.device_id }}</code></p>
+      {% endif %}
       {% if lane.problem %}
         {#- The server's own words, verbatim: `no-account` says the wrapper is up and only
             an account is missing, and `not serving` says where the reason is. The two are
             never rewritten into one sentence here. -#}
         <p class="error" role="alert">{{ lane.detail }}</p>
+      {% endif %}
+      {% if lane.reason %}
+        {#- A retained Apple-side cause: the fix is outside the hub, but the retry has to be
+            addressable to *this* lane. The aggregate Start starts every lane, which is a
+            different claim than "try lane 1 again" and is why the per-lane route exists. -#}
+        <p class="row">
+          <button type="button" class="secondary" data-action="lane-start"
+                  data-lane-index="{{ lane.index }}">Retry {{ lane.id }}</button>
+        </p>
       {% endif %}
       {% if lane.problem == 'no-account' %}
         <form class="lane-login" method="post"
@@ -157,13 +180,16 @@
 
 <details class="card" id="wrapper-state"
          data-problem="{{ wrapper.problem or '' }}"
+         data-reason="{{ wrapper.reason or '' }}"
          data-ready="{{ '1' if wrapper.ready else '0' }}"
          {% if wrapper.problem %}open{% endif %}>
   {#- The summary carries the state, so a closed card -- the healthy case -- still answers
       "is it serving" without being opened. -#}
   <summary>
     <h2>Wrapper</h2>
-    {%- if wrapper.problem == 'no-account' %}
+    {%- if wrapper.reason %}
+      <span class="summary-state bad reason-{{ wrapper.reason }}">{{ reason_labels.get(wrapper.reason, wrapper.reason) }}</span>
+    {%- elif wrapper.problem == 'no-account' %}
       <span class="summary-state bad">no Apple account logged in</span>
     {%- elif wrapper.problem %}
       <span class="summary-state bad">not serving</span>
@@ -171,7 +197,22 @@
       <span class="summary-state ok">serving{% if wrapper.regions %} &middot; {{ wrapper.regions | join(', ') }}{% endif %}</span>
     {%- endif %}
   </summary>
-  {% if wrapper.problem == 'no-account' %}
+  {% if wrapper.reason %}
+    {#- A retained Apple-side fatal state. It gets its own branch because the two ordinary
+        problems are fixed by a login box or a Start button, and this one is fixed nowhere
+        in this hub: the words have to say that before they offer a button that cannot work. -#}
+    <p class="error wrapper-alert" role="alert">
+      <strong>{{ reason_labels.get(wrapper.reason, wrapper.reason) }}.</strong>
+      {{ wrapper.detail }}
+    </p>
+    <p class="muted small">
+      Restarting does not clear this. <strong>Start</strong> below will try once more, but
+      expect the same result until the Apple-side condition is fixed.
+    </p>
+    {% if not wrapper_lanes %}
+      <p class="row"><button type="button" data-action="wrapper-start" class="secondary">Retry anyway</button></p>
+    {% endif %}
+  {% elif wrapper.problem == 'no-account' %}
     <p class="error" role="alert">{{ wrapper.detail }}</p>
     {#- With lanes, the login affordance belongs to the lane it logs in -- this button would
         post to the un-suffixed endpoint, which is lane 0, while the block above offers lane 0
@@ -267,6 +308,17 @@
   <p id="queue-overview" class="queue-overview" aria-live="off">
     {%- if remaining %}{{ remaining }} to go{% else %}Nothing left to download{% endif -%}
   </p>
+  {#- **The sentence the report was missing.** A wrapper that cannot serve leaves every row
+      `queued`, which reads as "the hub is slow" rather than "nothing will move until you act".
+      The full explanation stays in the wrapper card; this is the one line that sends a reader
+      there, rendered at the queue rather than below three `<details>` elements. -#}
+  {% if wrapper.problem %}
+    <p class="queue-blocked{% if wrapper.reason %} fatal{% endif %}" role="status">
+      <strong>{% if wrapper.reason %}{{ reason_labels.get(wrapper.reason, wrapper.reason) }}.{% else %}Not downloading.{% endif %}</strong>
+      {{ wrapper.detail }}
+      <a href="#wrapper-state" data-action="open-wrapper-state">Open the wrapper card</a>
+    </p>
+  {% endif %}
 
   {#- Two controls, because until now there was no way to remove a row: `DELETE
       /api/jobs/{id}` only marks a job `cancelled`, so a queue could only grow. The scope is

@@ -208,13 +208,30 @@
        needed, rather than present and empty. */
     var nodes = [];
     if (body && body.wrapper && body.wrapper.problem) {
+      var w = body.wrapper;
+      var headline;
+      var detail;
+      if (w.reason === "device-limit") {
+        headline = "Apple's device limit has been reached.";
+        detail = w.detail || "Remove an unused device in Apple Music, then press Start.";
+      } else if (w.reason === "account-disabled") {
+        headline = "Apple has disabled or locked this account.";
+        detail = w.detail || "Resolve the account state at appleid.apple.com, then log in.";
+      } else if (w.problem === "no-account") {
+        headline = "No Apple account is logged in.";
+        detail = "Log in on the queue page; the wrapper itself is ready.";
+      } else {
+        headline = "The wrapper is not serving.";
+        detail = w.detail || "It is not answering.";
+      }
       var p = el("p", "error");
       p.setAttribute("role", "alert");
-      if (body.wrapper.problem === "no-account") {
-        p.textContent = "Apple にログインしていません。";
-      } else {
-        p.textContent = body.wrapper.detail || "wrapper が応答しません";
-      }
+      p.appendChild(el("strong", "health-headline", headline));
+      p.appendChild(document.createTextNode(" " + detail + " "));
+      var more = el("a", "health-more", "Details");
+      more.href = "#wrapper-state";
+      more.dataset.action = "open-wrapper-state";
+      p.appendChild(more);
       nodes.push(p);
     }
     if (body && body.library) {
@@ -1244,6 +1261,14 @@
     var action = target.dataset.action;
     var jobId = target.dataset.jobId;
 
+    if (action === "open-wrapper-state") {
+      // The banner's "Details" is a link to a collapsed <details>; the jump alone leaves the
+      // reason hidden, which is the state the operator was already stuck in.
+      var card = document.getElementById("wrapper-state");
+      if (card) card.open = true;
+      return;
+    }
+
     if (action === "queue-load-history") {
       loadHistory();
     } else if (action === "filter-status") {
@@ -1260,6 +1285,11 @@
         else log((result.data && result.data.detail) || "Queue control failed.");
       }).catch(function () { log("Could not reach the hub to change queue state."); });
     } else if (action === "wrapper-start") post("/api/wrapper/start").then(reload);
+    else if (action === "lane-start") {
+      // The lane-addressed retry: "start every lane" is a different action from "start
+      // this one", and the lane card is where the operator is when they read the reason.
+      post("/api/wrapper/lanes/" + target.dataset.laneIndex + "/start").then(reload);
+    }
     else if (action === "wrapper-stop") post("/api/wrapper/stop").then(reload);
     else if (action === "wrapper-restart") post("/api/wrapper/restart").then(reload);
     else if (action === "wrapper-login") {
