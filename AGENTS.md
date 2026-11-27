@@ -213,11 +213,13 @@ cd hub && uv run pytest -v                   # ~880 tests; `--collect-only -q` c
   a second tab sees the same numbers. The page refreshes it on its five-second beat; the
   series is built by `app.js` as plain SVG (no chart library, CSP unchanged).
 - **The library scan is 153 s on the real tree (6,513 albums), and it is never on a page's
-  critical path.** `LibraryScanCache` holds the last scan, refreshes it in the background
-  (TTL 300 s) and is pre-warmed at startup; `_library_summary` answers `scanning: true`
-  until it lands instead of reporting a library of zero. Only the library page/duplicates
-  and the manual rescan await a walk. The walk runs on a daemon thread so a stop is not held
-  by it.
+  critical path.** `LibraryScanCache` holds the last scan and is pre-warmed at startup;
+  `_library_summary` answers `scanning: true` until it lands instead of reporting a library
+  of zero, and — load-bearing — it reads `cache.scan` rather than calling `current()`, so
+  the queue page's five-second refresh cannot start a walk on the same HDD the downloads are
+  writing to (that was a self-inflicted 153 s read pass every five minutes). Only the library
+  page, the duplicates report and the manual rescan ask for a fresh walk. The walk runs on a
+  daemon thread so a stop is not held by it.
 - **A shutdown stops new claims.** `_worker` checks `state.stopping` beside `queue_paused`;
   without it a drain kept claiming the next row as each finished, which with a 36k queue is
   the 300 s timeout on every stop rather than a real drain.

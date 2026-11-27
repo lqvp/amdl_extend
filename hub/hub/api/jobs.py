@@ -566,7 +566,9 @@ async def stats(request: Request) -> dict:
     else:
         running_lanes = sum(1 for lane in lanes if lane.running)
         total_lanes = len(lanes)
-    scan = await state.library_cache.current()
+    # See `_library_summary`: the dashboard's five-second poll must not trigger a walk on
+    # the downloads' disk. It shows the last scan and says "scanning" until the first one.
+    scan = state.library_cache.scan
     return {
         "counts": snapshot["counts"],
         "throughput": snapshot["throughput"],

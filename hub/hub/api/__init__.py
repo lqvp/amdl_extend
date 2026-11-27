@@ -648,7 +648,13 @@ async def _library_summary(state) -> dict:
     nothing says so. `albums` alone cannot distinguish that from a full library; the
     per-root count can.
     """
-    scan = await state.library_cache.current()
+    # **Never start a walk from a page or a status poll.** The queue page refreshes every
+    # five seconds and the library walk is 153 s on this drive; `current()` would start one
+    # whenever the cache was stale, putting a full read pass on the same HDD the downloads
+    # are writing to every five minutes. The count is cosmetic here, so the page reads the
+    # last scan; the library page and the manual rescan are the two places that ask for a
+    # fresh walk.
+    scan = state.library_cache.scan
     if scan is None:
         # The first walk is still running. Say so rather than reporting a library of zero:
         # zero albums with a healthy root is indistinguishable from an empty/unmounted one,
