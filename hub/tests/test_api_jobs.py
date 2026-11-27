@@ -5691,3 +5691,45 @@ async def test_the_legacy_fallback_can_be_switched_off(
     assert job.status == "failed"
     assert job.codec == "alac"
     assert ripper.stream_kind_calls == [], "the fallback probed while switched off"
+
+
+async def test_one_url_whose_expansion_raises_does_not_discard_the_rest(
+    running, authed, monkeypatch
+):
+    """The live 500: a vendor pydantic `ValidationError` escaped the per-URL `ResolveError`.
+
+    One artist that the storefront answered incompletely turned a 337-URL paste into an
+    unhandled exception, a 500, and every later URL lost. The contract is the opposite -- a
+    bad URL is reported beside the ones that queued -- so the catch has to cover what the
+    resolver actually raises, not only the error it classifies.
+    """
+    from hub.api import jobs as jobs_api
+    from hub.jobs import Leaf
+
+    good_url = "https://music.apple.com/jp/artist/good/1"
+    bad_url = "https://music.apple.com/jp/artist/broken/2"
+
+    async def fake_expand(url, *, codec, language, web_api):
+        if url == bad_url:
+            raise ValueError("1 validation error for AlbumMeta\ndata\n  Field required")
+        return [
+            Leaf(
+                adam_id="1", title="t", album_name="A", artist_name="X", codec=codec,
+                language=language, url=good_url, storefront="jp",
+            )
+        ]
+
+    monkeypatch.setattr(jobs_api, "expand", fake_expand)
+
+    response = await authed.post(
+        "/api/jobs", json={"urls": [bad_url, good_url], "codec": "alac"}
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["created"], "the good URL was discarded with the bad one"
+    assert [problem["url"] for problem in body["problems"]] == [bad_url]
+    assert "ValueError" in body["problems"][0]["detail"]
+    assert "Field required" not in body["problems"][0]["detail"], (
+        "the problem detail should be the class and the first line, not a pydantic dump"
+    )

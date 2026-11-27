@@ -33,7 +33,7 @@ import json
 import sys
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlparse, urlsplit
@@ -321,6 +321,39 @@ def _path_segment(url: str) -> str | None:
     return None
 
 
+#: How many URLs one enqueue request expands at once. Each expansion is at least one Apple
+#: API round-trip (an artist is several), so serial expansion made a 337-URL paste a
+#: multi-minute request. Five keeps a large paste moving without hammering the storefront,
+#: and per-URL isolation does not depend on it.
+ENQUEUE_CONCURRENCY = 5
+
+
+@dataclass(slots=True)
+class _Enqueued:
+    """One URL's outcome, kept together so the batch can be reassembled in input order."""
+
+    created: list[int]
+    deduplicated: list[int]
+    rejected: list[str]
+    problems: list[dict]
+
+
+def _enqueue_problem(url: str, exc: Exception) -> dict:
+    """A problem entry for an exception the resolver did not classify.
+
+    **`ResolveError` is not the only thing that can come out of `expand`.** The vendor's
+    catalogue models are pydantic, and a response that fails validation raises
+    `ValidationError` from inside the resolver -- the live case, on an artist the storefront
+    answered incompletely. Before this, that exception escaped the per-URL `except
+    ResolveError`, so one bad artist turned the whole enqueue into a 500 and threw away every
+    URL after it. The endpoint's contract is the opposite: one bad URL is reported beside the
+    ones that queued. The first line is kept because a pydantic dump is 40 lines of schema
+    and the reader needs the class and the field.
+    """
+    message = str(exc).strip().splitlines()[0] if str(exc).strip() else "no detail"
+    return {"url": url, "detail": f"{type(exc).__name__}: {message[:300]}"}
+
+
 @router.post("/api/jobs")
 async def create_jobs(request: Request, body: _JobsBody | None = None) -> Response:
     """Expand each URL and enqueue every track it names.
@@ -373,47 +406,83 @@ async def create_jobs(request: Request, body: _JobsBody | None = None) -> Respon
     rejected: list[str] = []
     problems: list[dict] = []
 
-    for url in payload.urls:
+    semaphore = asyncio.Semaphore(ENQUEUE_CONCURRENCY)
+
+    async def _enqueue_one(url: str) -> _Enqueued:
+        """Expand and store one URL, reporting failure instead of raising.
+
+        The semaphore bounds the storefront round-trips, not the store write: `create_batch`
+        is synchronous, so it cannot interleave with another URL's write.
+        """
         cleaned = url.strip() if isinstance(url, str) else ""
-        try:
-            leaves = await expand(cleaned, codec=payload.codec, language=language, web_api=web_api)
-        except ResolveError as exc:
-            problems.append({"url": url, "detail": str(exc)})
-            continue
+        async with semaphore:
+            try:
+                leaves = await expand(
+                    cleaned, codec=payload.codec, language=language, web_api=web_api
+                )
+            except ResolveError as exc:
+                return _Enqueued([], [], [], [{"url": url, "detail": str(exc)}])
+            except Exception as exc:  # noqa: BLE001 - one URL's bug is not the batch's
+                # Includes the vendor's pydantic ValidationError, which used to escape as a
+                # 500 and discard every later URL in the request.
+                return _Enqueued([], [], [], [_enqueue_problem(url, exc)])
 
-        if not leaves:
-            problems.append(
-                {"url": url, "detail": "that URL named no tracks -- an empty album, playlist "
-                                       "or artist, which is an answer rather than a failure."}
+            if not leaves:
+                return _Enqueued(
+                    [],
+                    [],
+                    [],
+                    [
+                        {
+                            "url": url,
+                            "detail": "that URL named no tracks -- an empty album, playlist "
+                            "or artist, which is an answer rather than a failure.",
+                        }
+                    ],
+                )
+
+            url_created: list[int] = []
+            url_deduplicated: list[int] = []
+            url_rejected: list[str] = []
+            url_problems: list[dict] = []
+            try:
+                result = state.jobs.create_batch(
+                    cleaned, parent_type_for(cleaned, len(leaves)), leaves,
+                    force=payload.force,
+                )
+            except ValueError as exc:
+                # The partial application is the point. `create_batch` wrote the leaves
+                # before the refused one and will not attempt the ones after it, and a
+                # `BatchRefused` carries exactly what landed -- the created ids and the
+                # holders the folded leaves went into, including holders in other batches,
+                # which no read-back by `parent_url` could have found. A plain `ValueError`
+                # is a batch-level argument refused before the first insert, so nothing
+                # landed.
+                result = exc.result if isinstance(exc, BatchRefused) else BatchResult()
+                url_rejected.append(_rejected_name(leaves, cleaned))
+                url_problems.append({"url": url, "detail": str(exc)})
+
+            url_created.extend(result.created)
+            url_deduplicated.extend(result.deduplicated)
+            _remember_leaves(state, leaves, result.created)
+            # Per-URL, not cumulative (I6). The running totals above are what the *response*
+            # reports; what a stream frame carries is what *this* URL queued, because a tab
+            # merges frames and would otherwise log ids it has already seen. The two frames
+            # of a two-URL request used to carry all four ids each, and `app.js` logged ids
+            # 3 and 4 on the first frame it saw.
+            _publish_batch(
+                state, url=cleaned, created=result.created, deduplicated=result.deduplicated
             )
-            continue
+            return _Enqueued(url_created, url_deduplicated, url_rejected, url_problems)
 
-        try:
-            result = state.jobs.create_batch(
-                cleaned, parent_type_for(cleaned, len(leaves)), leaves, force=payload.force
-            )
-        except ValueError as exc:
-            # The partial application is the point. `create_batch` wrote the leaves before
-            # the refused one and will not attempt the ones after it, and a `BatchRefused`
-            # carries exactly what landed -- the created ids and the holders the folded
-            # leaves went into, including holders in other batches, which no read-back by
-            # `parent_url` could have found. A plain `ValueError` is a batch-level argument
-            # refused before the first insert, so nothing landed.
-            result = exc.result if isinstance(exc, BatchRefused) else BatchResult()
-            rejected.append(_rejected_name(leaves, cleaned))
-            problems.append({"url": url, "detail": str(exc)})
-
-        created.extend(result.created)
-        deduplicated.extend(result.deduplicated)
-        _remember_leaves(state, leaves, result.created)
-        # Per-URL, not cumulative (I6). The running totals above are what the *response*
-        # reports; what a stream frame carries is what *this* URL queued, because a tab
-        # merges frames and would otherwise log ids it has already seen. The two frames of a
-        # two-URL request used to carry all four ids each, and `app.js` logged ids 3 and 4 on
-        # the first frame it saw.
-        _publish_batch(
-            state, url=cleaned, created=result.created, deduplicated=result.deduplicated
-        )
+    # Input order, not completion order: `gather` preserves the argument order, so the
+    # response's lists read like the paste did even though the expansions overlapped.
+    outcomes = await asyncio.gather(*(_enqueue_one(url) for url in payload.urls))
+    for outcome in outcomes:
+        created.extend(outcome.created)
+        deduplicated.extend(outcome.deduplicated)
+        rejected.extend(outcome.rejected)
+        problems.extend(outcome.problems)
 
     body_out: dict[str, Any] = {
         "created": created,

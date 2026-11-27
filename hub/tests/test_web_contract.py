@@ -602,7 +602,9 @@ def test_enqueue_and_queue_actions_patch_rows_without_reloading():
     script = (root / "static/app.js").read_text(encoding="utf-8")
 
     assert 'id="enqueue-feedback"' in template
-    assert "return hydrateJobs(created)" in script
+    assert "return hydrateJobs(totals.created)" in script, (
+        "the chunked submit hydrates every id the chunks created, not one chunk's list"
+    )
     assert "upsertIfUnchanged(result.data, cancelRevision)" in script
     assert "upsertIfUnchanged(result.data, retryRevision)" in script
     assert 'requestJson("/api/jobs/finished", { method: "DELETE" })' in script
@@ -1562,3 +1564,17 @@ async def test_a_lane_reports_the_device_id_apple_will_show(tmp_path, ripper):
     assert "Retry lane1" in body
     script = (WEB / "static/app.js").read_text(encoding="utf-8")
     assert '"/api/wrapper/lanes/" + target.dataset.laneIndex + "/start"' in script
+
+
+def test_the_enqueue_form_sends_a_long_paste_in_chunks():
+    """One request for hundreds of URLs is minutes of wall clock; browsers give up on it.
+
+    The live report was a paste the page could not finish: the server was still expanding
+    while the browser had already shown "Could not reach the hub". The form now sends short
+    chunks, shows progress, and puts back only the links that were not attempted, so a retry
+    cannot re-submit what already queued.
+    """
+    script = (WEB / "static/app.js").read_text(encoding="utf-8")
+    assert "var ENQUEUE_CHUNK = 8" in script
+    assert "urls.slice(attempted, attempted + ENQUEUE_CHUNK)" in script
+    assert "urls.slice(attempted)" in script, "a failed chunk has to go back into the form"

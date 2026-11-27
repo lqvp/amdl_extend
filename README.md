@@ -227,6 +227,11 @@ messages in that family are catalogue facts -- the track is not available in the
 and the queue carries the client's reason verbatim; re-queueing will not change them.
 `AMD_CODEC_FALLBACK=0` keeps lossless-or-nothing behaviour.
 
+**"A very long paste."** The form sends URLs in chunks with progress, and the server expands
+several at once while isolating each URL's failure: one artist the catalogue answers
+incompletely is reported beside the links that queued, instead of turning the whole paste into
+a 500. Only the links that were not attempted stay in the form after an interruption.
+
 **"Why did a lane stop on its own?"** A device-limit or disabled-account death is confirmed by
 exactly one automatic restart and then latched — the hub does not keep retrying a cause that
 reproduces. The reason survives the process: the page shows it, and `/api/status` carries it as

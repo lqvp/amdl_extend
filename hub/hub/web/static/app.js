@@ -1698,84 +1698,149 @@
     }
     if (urlsBox) urlsBox.addEventListener("input", renderLinkCount);
 
+    /* **A long paste is not one request.** Each expansion is at least one Apple API
+     * round-trip (an artist is several), and the server now bounds them five at a time -- but
+     * a single request for 337 URLs is still minutes of wall clock, which is longer than a
+     * browser or a proxy will wait. That is the "Could not reach the hub" the operator saw
+     * while the server was still working, and an unhandled catalogue error in one URL turned
+     * the whole request into a 500. Chunks keep each request short, show progress, and let a
+     * failure put back exactly the links that were not attempted.
+     */
+    var ENQUEUE_CHUNK = 8;
+
     enqueue.addEventListener("submit", function (event) {
       event.preventDefault();
       showError("#enqueue-error", "");
-      setEnqueueFeedback("Adding your links…");
-      if (enqueueButton) {
-        enqueueButton.disabled = true;
-        enqueueButton.textContent = "Adding…";
-      }
       var fields = readForm(enqueue);
       var urls = linksIn(fields.urls).links;
-      post("/api/jobs", {
-        urls: urls,
-        codec: fields.codec,
-        language: fields.language || "",
-        force: fields.force === "1",
-      }).then(function (result) {
-        if (!result.data) {
-          showError("#enqueue-error", "The hub returned an empty response.");
-          setEnqueueFeedback("");
-          return;
-        }
-        var problems = result.data.problems || [];
-        if (!result.ok && !problems.length) {
-          showError("#enqueue-error", result.data.detail || "The links could not be added.");
-          setEnqueueFeedback("");
-          return;
-        }
-        if (problems.length) {
-          // A partial batch is a 200, so the detail has to be surfaced here: the tracks that
-          // were queued are queued, and the one that was refused is named.
+      var totals = {
+        created: [],
+        deduplicated: [],
+        skipped: [],
+        rejected: [],
+        problems: [],
+      };
+      var attempted = 0;
+      if (enqueueButton) {
+        enqueueButton.disabled = true;
+        enqueueButton.textContent = "Adding...";
+      }
+      setEnqueueFeedback(
+        urls.length ? "Adding " + urls.length + " link(s)..." : "Adding your links..."
+      );
+
+      function addChunk() {
+        if (attempted >= urls.length) return Promise.resolve();
+        var chunk = urls.slice(attempted, attempted + ENQUEUE_CHUNK);
+        setEnqueueFeedback(
+          "Adding " + Math.min(attempted + ENQUEUE_CHUNK, urls.length) + "/" +
+            urls.length + "..."
+        );
+        return post("/api/jobs", {
+          urls: chunk,
+          codec: fields.codec,
+          language: fields.language || "",
+          force: fields.force === "1",
+        }).then(function (result) {
+          var data = result.data || {};
+          ["created", "deduplicated", "skipped", "rejected", "problems"].forEach(
+            function (key) {
+              (data[key] || []).forEach(function (item) { totals[key].push(item); });
+            }
+          );
+          // A 4xx with no per-URL problems is about the request itself (an unknown codec,
+          // a client that never started): every remaining chunk would say the same thing,
+          // so stop and leave them in the form.
+          if (!result.ok && !(data.problems && data.problems.length)) {
+            var refusal = new Error(data.detail || "The links could not be added.");
+            refusal.refusal = true;
+            throw refusal;
+          }
+          attempted += chunk.length;
+          return addChunk();
+        });
+      }
+
+      addNext();
+      function addNext() {
+        return addChunk().then(function () {
+          var problems = totals.problems;
+          if (problems.length) {
+            // Only the refused links go back into the form: the ones that queued must not be
+            // re-submitted, and the old single-request handler left *everything* there.
+            enqueue.querySelector('[name="urls"]').value = problems
+              .map(function (problem) { return problem.url; })
+              .join("\n");
+            renderLinkCount();
+            showError(
+              "#enqueue-error",
+              problems
+                .map(function (problem) { return problem.url + ": " + problem.detail; })
+                .join("\n")
+            );
+          } else {
+            enqueue.querySelector('[name="urls"]').value = "";
+            renderLinkCount();
+          }
+          try {
+            localStorage.setItem(
+              ENQUEUE_MEMORY,
+              JSON.stringify({
+                codec: fields.codec,
+                language: fields.language || "",
+                force: fields.force === "1",
+              })
+            );
+          } catch (err) {
+            /* The submit still worked. A refused store costs the next visit one click. */
+          }
+          (totals.rejected || []).forEach(function (name) {
+            log("not queued: " + name);
+          });
+          var summary = [];
+          if (totals.created.length) summary.push("Added " + totals.created.length + " job(s)");
+          if (totals.deduplicated.length) {
+            summary.push(totals.deduplicated.length + " already queued");
+          }
+          if (totals.skipped.length) summary.push(totals.skipped.length + " skipped");
+          if (totals.problems.length) {
+            summary.push(totals.problems.length + " link(s) need attention above");
+          }
+          if (!summary.length) summary.push("No new jobs were added");
+          return hydrateJobs(totals.created).then(function () {
+            setEnqueueFeedback(
+              summary.join(" · ") + ". The queue below is up to date."
+            );
+            if (queueEmpty && jobs.size === 0) applyQueueFilters();
+          });
+        }).catch(function (error) {
+          // Whatever has not been attempted yet goes back into the form. `attempted` is the
+          // number this tab has actually had answered, so a chunk that failed mid-flight is
+          // included and a chunk that succeeded is not.
+          var remaining = urls.slice(attempted);
+          enqueue.querySelector('[name="urls"]').value = remaining.join("\n");
+          renderLinkCount();
           showError(
             "#enqueue-error",
-            problems.map(function (problem) { return problem.url + ": " + problem.detail; }).join("\n")
+            (error && error.refusal
+              ? error.message
+              : "Could not reach the hub.") +
+              " " +
+              remaining.length +
+              " link(s) are still in the form."
           );
-        }
-        try {
-          localStorage.setItem(
-            ENQUEUE_MEMORY,
-            JSON.stringify({
-              codec: fields.codec,
-              language: fields.language || "",
-              force: fields.force === "1",
-            })
+          setEnqueueFeedback(
+            totals.created.length
+              ? "Added " + totals.created.length + " job(s) before the interruption."
+              : ""
           );
-        } catch (err) {
-          /* The submit still worked. A refused store costs the next visit one click. */
-        }
-        (result.data.rejected || []).forEach(function (name) {
-          log("not queued: " + name);
+        }).finally(function () {
+          if (enqueueButton) {
+            enqueueButton.disabled = false;
+            enqueueButton.textContent = "Add to queue";
+          }
         });
-        var created = result.data.created || [];
-        var summary = [];
-        if (created.length) summary.push("Added " + created.length + " job(s)");
-        if ((result.data.deduplicated || []).length) {
-          summary.push((result.data.deduplicated || []).length + " already queued");
-        }
-        if ((result.data.skipped || []).length) {
-          summary.push((result.data.skipped || []).length + " skipped");
-        }
-        if (problems.length) summary.push(problems.length + " link(s) need attention above");
-        if (!summary.length) summary.push("No new jobs were added");
-        if (created.length && !problems.length) {
-          enqueue.querySelector('[name="urls"]').value = "";
-          renderLinkCount();
-        }
-        return hydrateJobs(created).then(function () {
-          setEnqueueFeedback(summary.join(" · ") + ". The queue below is up to date.");
-          if (queueEmpty && jobs.size === 0) applyQueueFilters();
-        });
-      }).catch(function () {
-        showError("#enqueue-error", "Could not reach the hub. Your links are still in the form.");
-        setEnqueueFeedback("");
-      }).finally(function () {
-        if (enqueueButton) {
-          enqueueButton.disabled = false;
-          enqueueButton.textContent = "Add to queue";
-        }
-      });
+      }
     });
   }
 })();
