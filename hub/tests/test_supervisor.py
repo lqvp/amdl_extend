@@ -107,7 +107,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-            if MODE == "crash_after_ready":
+            if MODE in ("crash_after_ready", "device_limit_after_ready", "device_limit_live"):
                 # The response is already on the wire, so the supervisor's probe succeeds
                 # and `start()` returns; the exit happens after. Dicts are ordered here.
                 CRASH_AFTER_FIRST_STATUS.set()
@@ -198,6 +198,21 @@ def _install_sigterm():
     # than a test of this stub. Main thread only -- `signal.signal` raises elsewhere, and
     # "crash_after_ready" serves on a worker.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
+
+def _device_limit():
+    """Verbatim shape of the real line (`lite/auth.cpp:14`).
+
+    The payload prints Apple's dialog title, answers the dialog, and then exits 1 because no
+    key can be fetched. Double braces are `.format`'s, not the log's.
+    """
+    print(
+        "2026-11-27 00:00:01.000 [INFO ] dialogHandler: "
+        "{{title: Device limit reached for this Apple Account., "
+        "message: To continue, open the Music app on your computer, go to Account > "
+        "Account Settings > Manage Devices, and remove unused devices.}}",
+        flush=True,
+    )
 
 
 def _serve_forever(port):
@@ -335,6 +350,9 @@ def _main():
         flush=True,
     )
 
+    if MODE == "device_limit":
+        _device_limit()
+        sys.exit(1)
     if MODE == "banner_then_exit":
         sys.exit(0)
     if MODE == "hang":
@@ -349,6 +367,21 @@ def _main():
         _spawn_grandchild()
         _serve_forever(port)
         return
+
+    if MODE in ("device_limit_after_ready", "device_limit_live"):
+        # Serves *first*, so the dialog arrives while the lane is answering `/status` with
+        # `regions` -- the window in which a probe-first readiness gate says "serving" and the
+        # hub routes a track into a lane that will refuse it. The new gate reads the dialog
+        # before the probe. `_after_ready` then dies; `_live` keeps answering, which is the
+        # shape the payload actually has while the dialog is open.
+        threading.Thread(target=_serve_forever, args=(port,), daemon=True).start()
+        CRASH_AFTER_FIRST_STATUS.wait()
+        _device_limit()
+        if MODE == "device_limit_after_ready":
+            time.sleep(0.1)
+            sys.exit(1)
+        while True:
+            time.sleep(0.2)
 
     if MODE in ("crash_after_ready", "crash_once"):
         # Becomes ready, then dies the moment anybody checks. This is the watcher's path:
@@ -489,6 +522,24 @@ def fake_launcher_crash_after_ready(tmp_path: Path) -> Path:
     process is alive.
     """
     return _stub(tmp_path, "crash_after_ready")
+
+
+@pytest.fixture
+def fake_launcher_device_limit(tmp_path: Path) -> Path:
+    """A launcher that reports Apple's device limit instead of serving."""
+    return _stub(tmp_path, "device_limit")
+
+
+@pytest.fixture
+def fake_launcher_device_limit_after_ready(tmp_path: Path) -> Path:
+    """Serves, then reports the device limit on the first `/status` and exits."""
+    return _stub(tmp_path, "device_limit_after_ready")
+
+
+@pytest.fixture
+def fake_launcher_device_limit_live(tmp_path: Path) -> Path:
+    """Serves, reports the device limit, and keeps answering: the gated-but-alive lane."""
+    return _stub(tmp_path, "device_limit_live")
 
 
 @pytest.fixture
@@ -1864,3 +1915,147 @@ async def test_serving_keeps_the_regions_it_observed() -> None:
         "the render needs the fact, not just the verdict: wrapper_state answers with "
         "these and start() gates on them"
     )
+
+
+# --- an Apple-side fatal state is reported, not looped ---------------------
+
+
+async def test_a_device_limit_at_start_is_reported_without_retrying(
+    fake_launcher_device_limit, tmp_path
+):
+    """A start that meets Apple's device limit fails once, with that reason.
+
+    The old path classified every death as "worth retrying" and spent the whole budget on a
+    condition that no restart can change -- then the page showed the generic "no wrapper is
+    running", because the child that held the dialog was discarded. The number of spawns is
+    the assertion: one, not one-per-budget-attempt.
+    """
+    lines: list[str] = []
+    sup = _supervisor(
+        fake_launcher_device_limit, tmp_path, log_sink=lines.append, max_restarts=3
+    )
+    with pytest.raises(SupervisorError) as excinfo:
+        await sup.start()
+
+    assert "device limit" in str(excinfo.value).lower(), str(excinfo.value)
+    assert sup.failure is not None
+    assert sup.failure.kind == "device-limit"
+    assert sup.failure.exit_code == 1
+    assert "Device limit reached" in sup.failure.line
+    assert "Manage Devices" in sup.failure_detail
+    assert not sup.running
+    assert sum(1 for line in lines if "spawning" in line) == 1, lines
+    assert not any("restarting the wrapper in" in line for line in lines), lines
+
+
+async def test_a_device_limit_after_ready_costs_one_confirmation_restart(
+    fake_launcher_device_limit_after_ready, tmp_path
+):
+    """Seen while serving: gate, confirm once, then latch -- never a third spawn.
+
+    The confirmation is the one concession to a prose classifier: it turns "this string looks
+    fatal" into "the same condition came back", at the cost of a single 0.5 s restart. After
+    that, the reason is retained and the lane waits for an operator Start.
+    """
+    lines: list[str] = []
+    sup = _supervisor(
+        fake_launcher_device_limit_after_ready,
+        tmp_path,
+        log_sink=lines.append,
+        max_restarts=3,
+    )
+    await sup.start()
+    try:
+        for _ in range(300):
+            if any("will not be restarted again" in line for line in lines):
+                break
+            await asyncio.sleep(0.05)
+        assert sup.failure is not None, lines
+        assert sup.failure.kind == "device-limit"
+        assert sup.failure_confirmed, lines
+        assert not sup.running
+        confirmations = [line for line in lines if "one confirmation restart" in line]
+        assert len(confirmations) == 1, lines
+        # The retained reason is what `/api/wrapper` and a parked row now quote.
+        readiness = await observe_readiness(sup)
+        assert readiness.kind == "down"
+        assert "device limit" in readiness.detail.lower()
+    finally:
+        await sup.stop()
+
+
+async def test_a_device_limit_dialog_closes_the_gate_before_the_process_dies(
+    fake_launcher_device_limit_live, tmp_path
+):
+    """The 65 s window: the lane still answers `/status` with regions and must not be used.
+
+    The live log showed the payload listening and reporting storefronts for about a minute
+    after login while Apple had already refused a key. A probe-first readiness gate calls that
+    `serving`; the log line is the earlier evidence and the one acted on here.
+    """
+    sup = _supervisor(
+        fake_launcher_device_limit_live, tmp_path, log_sink=lambda _: None
+    )
+    await sup.start()
+    try:
+        for _ in range(200):
+            if sup.failure is not None:
+                break
+            await asyncio.sleep(0.05)
+        assert sup.running, "the stub should still be answering /status"
+        assert not sup.servable, "a device-limited lane must not be a routing candidate"
+        readiness = await observe_readiness(sup)
+        assert readiness.kind == "fatal", readiness
+        assert "device limit" in readiness.detail.lower()
+    finally:
+        await sup.stop()
+
+
+async def test_two_concurrent_starts_install_one_watcher(fake_launcher, tmp_path):
+    """`start()` is a check-then-act over awaits, so it has to be serialised.
+
+    Two callers (boot plus a page click, or a login's restart plus a reload) used to both pass
+    `if self.running`, both reset the budget, and both install a watcher on the same child.
+    """
+    lines: list[str] = []
+    sup = _supervisor(fake_launcher, tmp_path, log_sink=lines.append)
+    await asyncio.gather(sup.start(), sup.start())
+    try:
+        assert sup.running
+        assert sum(1 for line in lines if "spawning" in line) == 1, lines
+        watchers = [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name() == "wrapper-lite-watch"
+        ]
+        assert len(watchers) == 1, watchers
+    finally:
+        await sup.stop()
+
+
+async def test_a_manual_start_clears_the_fatal_latch(
+    fake_launcher_device_limit_live, tmp_path
+):
+    """The operator's override has to be a way out, or the latch is a dead end.
+
+    A device-limited lane that is still answering is gated but running, so `start()` returns
+    early -- deliberately after clearing the record. That is the "I removed a device, try
+    again" path: without it the only way to clear the page's reason would be a restart of the
+    whole hub.
+    """
+    sup = _supervisor(fake_launcher_device_limit_live, tmp_path, log_sink=lambda _: None)
+    await sup.start()
+    try:
+        for _ in range(200):
+            if sup.failure is not None:
+                break
+            await asyncio.sleep(0.05)
+        assert sup.failure is not None
+        assert not sup.servable
+
+        await sup.start()
+
+        assert sup.failure is None
+        assert sup.servable
+    finally:
+        await sup.stop()

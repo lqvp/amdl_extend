@@ -206,6 +206,8 @@ def _wrapper_payload(
     regions = list(readiness.regions)
     problem: str | None = None
     detail: str | None = None
+    failure = getattr(supervisor, "failure", None)
+    failure_detail = getattr(supervisor, "failure_detail", "")
 
     if running:
         if readiness.kind == "no-account":
@@ -214,21 +216,27 @@ def _wrapper_payload(
             # from `detail` so that the two messages cannot be read as one.
             problem = "no-account"
             detail = NO_ACCOUNT_DETAIL
-        elif readiness.kind == "unreachable":
+        elif readiness.kind in {"unreachable", "fatal"}:
             # "Cannot be asked", and the probe's own error is all that may honestly
-            # be said about the wrapper.
+            # be said about the wrapper. A `fatal` observation is stronger: the lane said
+            # something Apple-side that makes it unserviceable even though it is still
+            # answering, and that sentence is the one to show.
             problem = "unavailable"
-            detail = readiness.detail
+            detail = failure_detail or readiness.detail
     else:
         # A `start()` that failed is the one case where nothing can be probed, and the
         # message it left behind is the only evidence there is. It is classified rather than
         # collapsed, because "the wrapper is not running because nobody has logged in" and
         # "the wrapper is not running because it did not start" need different buttons --
-        # and the first is the state every fresh install is in.
-        detail = startup_error or NOT_RUNNING_DETAIL
-        problem = (
-            classify_supervisor_failure(detail) if startup_error else "unavailable"
-        )
+        # and the first is the state every fresh install is in. A retained fatal reason is
+        # *more* specific than either, and outranks both.
+        detail = failure_detail or startup_error or NOT_RUNNING_DETAIL
+        if failure_detail:
+            problem = "unavailable"
+        elif startup_error:
+            problem = classify_supervisor_failure(detail)
+        else:
+            problem = "unavailable"
 
     return {
         "running": running,
@@ -238,6 +246,8 @@ def _wrapper_payload(
         "regions": regions,
         "ready": problem is None,
         "problem": problem,
+        "reason": failure.kind if failure is not None else None,
+        "device_id": getattr(supervisor, "device_id", None),
         "detail": detail,
     }
 

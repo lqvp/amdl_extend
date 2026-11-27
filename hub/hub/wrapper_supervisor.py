@@ -176,6 +176,47 @@ TWOFA_MARKERS: tuple[str, ...] = (
     "Enter your 2FA code into",
 )
 
+# Apple-side dialogs that no restart can clear.
+#
+# The payload prints the OS dialog's *title* (`lite/auth.cpp:9-15`) and nothing else: there is
+# no protocol id to read, so this is prose matching, and it is kept to a closed set of titles
+# whose meaning is not in doubt. It is deliberately not "any dialog": a per-track dialog
+# ("This song is currently unavailable") is the catalogue answering one request and must not
+# take a lane out of service. The class is what the hub stores and reports; the title is only
+# how it was recognised, and the raw line is quoted beside it so a wrong match is visible.
+#
+# A lane that reports one of these is not restarted automatically after the first confirmation
+# (see `_restart_after_crash`): restarting changes the process, not Apple's device list, so it
+# cannot fix the cause, and a loop of it is what turned a specific failure into the generic
+# "no wrapper is running" the operator saw.
+FATAL_DIALOGS: tuple[tuple[str, str], ...] = (
+    ("Device limit reached", "device-limit"),
+    ("has been disabled", "account-disabled"),
+    ("has been locked", "account-disabled"),
+)
+
+#: How each class is spelled for the operator, before the lane's own evidence is appended.
+FAILURE_LABELS: dict[str, str] = {
+    "device-limit": "Apple's device limit for this account has been reached",
+    "account-disabled": "Apple has locked or disabled this account",
+}
+
+#: What the operator has to do, keyed by class. The device-limit text says *where* the
+#: devices are managed because "remove unused devices" alone was the unfollowable half: the
+#: account view lists devices this deployment cannot name.
+FAILURE_ACTIONS: dict[str, str] = {
+    "device-limit": (
+        "open Apple Music on a computer, go to Account > Account Settings > Manage Devices, "
+        "and remove a device this deployment no longer uses -- not this lane's own entry, "
+        "which is the one identified above -- then press Start. Each lane keeps its device "
+        "identity across restarts, so a restart never spends a second slot."
+    ),
+    "account-disabled": (
+        "sign in to appleid.apple.com, resolve the account state Apple names, then log in "
+        "again from this page."
+    ),
+}
+
 # `wrapper-lite-rootless.c` reports every namespace failure as a bare `perror()` and exits.
 # These are the strings, so a start-up failure can say which one it was instead of leaving
 # the operator to guess from "Operation not permitted".
@@ -239,6 +280,33 @@ class NoAccountLoggedIn(SupervisorError):
     """
 
 
+class FatalWrapperState(SupervisorError):
+    """The wrapper reported a condition that a restart cannot clear.
+
+    Raised by `start()`/`_wait_ready` when a lane has already printed one of `FATAL_DIALOGS`
+    for this epoch. It is a `SupervisorError` -- callers show it verbatim -- but a distinct
+    type so the automatic-restart loop can tell "died, worth one confirmation attempt" from
+    "died for a reason that will reproduce exactly".
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class WrapperFailure:
+    """One fatal Apple-side state, kept after the child that reported it is gone.
+
+    `line` is the scrubbed dialog line: the scrubbing happens in `_deliver`, and the
+    classifier receives the *raw* line first (`_check_fatal`), so matching is not defeated by
+    a redaction while nothing unredacted is ever stored. `at` is wall clock, because it is
+    shown to an operator; `exit_code` is filled in when the child dies, so the record says
+    both what Apple said and what the process did.
+    """
+
+    kind: Literal["device-limit", "account-disabled"]
+    line: str
+    at: float
+    exit_code: int | None = None
+
+
 class _ChildExited(SupervisorError):
     """Internal: the child died, so the attempt is worth repeating.
 
@@ -277,6 +345,9 @@ class _Child:
 
     proc: asyncio.subprocess.Process
     label: str
+    #: Wall clock at spawn. A retained failure older than this belongs to a previous child,
+    #: and must not make the *next* child look fatal before it has said anything itself.
+    spawned_at: float = field(default_factory=time.time)
     pump: asyncio.Task | None = None
     tail: deque[str] = field(default_factory=lambda: deque(maxlen=LOG_TAIL_LINES))
     partial: str = ""
@@ -320,7 +391,7 @@ class Readiness:
     encodes has one home instead of three.
     """
 
-    kind: Literal["serving", "no-account", "down", "unreachable"]
+    kind: Literal["serving", "no-account", "down", "unreachable", "fatal"]
     regions: tuple[str, ...]
     detail: str
 
@@ -362,7 +433,17 @@ async def observe_readiness(supervisor: WrapperSupervisor) -> Readiness:
       `_wait_ready` runs while it waits.
     """
     if not supervisor.running:
-        return Readiness(kind="down", regions=(), detail="")
+        detail = getattr(supervisor, "failure_detail", "")
+        return Readiness(kind="down", regions=(), detail=detail)
+    # **The fatal gate is checked before the probe, not after it.** A device-limited lane keeps
+    # answering `/status` from the storefronts it cached at login for up to a minute, so a
+    # probe-first order would report `serving` for exactly the window in which routing a track
+    # there produces an empty download. The evidence arrived in the log; it is acted on there.
+    fatal = getattr(supervisor, "fatal_kind", None)
+    if fatal:
+        return Readiness(
+            kind="fatal", regions=(), detail=getattr(supervisor, "failure_detail", "")
+        )
     try:
         payload = await supervisor.status()
     except Exception as exc:  # noqa: BLE001 - unknown is not down, and never will be
@@ -433,6 +514,26 @@ class WrapperSupervisor:
         # spawns the supervisor will make without being asked is bounded.
         self._restarts_used = 0
 
+        # The one serialisation point for an epoch. `start()` is a check-then-act over
+        # awaits ("if self.running: return", then spawn), so two callers -- a boot and a
+        # `POST /api/wrapper/start`, or a login's restart and a page reload -- could both
+        # pass the check, both reset the budget, and both install a crash watcher on the
+        # same child. One budget spent twice is how a lane restarts more times than it was
+        # ever allowed to.
+        self._start_lock = asyncio.Lock()
+
+        # A fatal Apple-side state, kept after the child is gone. `_failure_restarts` counts
+        # the single automatic restart that confirms it: the first sighting gates readiness
+        # immediately (the lane is not serviceable *now*), and the restart is spent to prove
+        # the condition reproduces. `None` means no such state this epoch; a manual
+        # `start()` is what clears it.
+        self._failure: WrapperFailure | None = None
+        self._failure_restarts = 0
+        #: True once a fatal class has been seen *after* the one confirmation restart. From
+        #: then on the lane is latched: another restart cannot change Apple's account state,
+        #: and the loop of them is what hid the cause. A manual `start()` resets all three.
+        self._failure_confirmed = False
+
         # Everything that must never reach a log pane, scrubbed on the way out. A set
         # because the order does not matter here -- `_scrub` sorts by length.
         self._secrets: set[str] = set()
@@ -480,6 +581,108 @@ class WrapperSupervisor:
         """
         return self._bound_port
 
+    @property
+    def servable(self) -> bool:
+        """Can this lane serve a request right now? Process up *and* no fatal condition.
+
+        `running` answers "is there a process". A device-limited lane has one and still must
+        not receive a track, so the router, the pool's aggregate and the scheduler's guard
+        ask this instead of `running` wherever the question is "serve" rather than "exists".
+        """
+        return self.running and self._failure is None
+
+    @property
+    def failure(self) -> WrapperFailure | None:
+        """The fatal Apple-side state this lane reported, if any. Cleared by `start()`."""
+        return self._failure
+
+    @property
+    def failure_confirmed(self) -> bool:
+        """Whether the fatal state has been seen after the one confirmation restart.
+
+        Exposed for the status page's wording ("reported twice, not retried") and for the
+        test that pins the single restart; the latch itself is internal.
+        """
+        return self._failure_confirmed
+
+    @property
+    def fatal_kind(self) -> str | None:
+        """The class that makes this lane unserviceable *now*, or `None`.
+
+        Set the moment the dialog is seen, before the process dies: a device-limited lane
+        still answers `/status` with its cached storefronts for up to a minute, and routing
+        a track into that window is what made the failure look like a working download that
+        produced nothing. `observe_readiness` reads this first, so the gate closes at the
+        same instant the evidence arrives.
+        """
+        return self._failure.kind if self._failure is not None else None
+
+    @property
+    def failure_detail(self) -> str:
+        """What happened, what it costs, and what the operator has to do about it."""
+        failure = self._failure
+        if failure is None:
+            return ""
+        label = FAILURE_LABELS[failure.kind]
+        action = FAILURE_ACTIONS[failure.kind]
+        device = f" This lane's device id is {self.device_id}." if self.device_id else ""
+        return (
+            f"{label}: the wrapper said {failure.line!r}. Restarting cannot clear this, so "
+            f"it is not restarted to recover.{device} To fix it, {action}"
+        )
+
+    @property
+    def device_id(self) -> str | None:
+        """The Android ID this lane presents to Apple, when it was given one explicitly.
+
+        Lane 0 runs without `--device-info` and derives its id from the account, so it has
+        no override to report; a lane above it has a generated id that must be visible
+        somewhere, because Apple's device list shows the model name for every lane and the
+        id is the only field that distinguishes them.
+        """
+        if not self._device_info:
+            return None
+        return self._device_info.rsplit("/", 1)[-1] or None
+
+    def _record_failure(
+        self,
+        kind: Literal["device-limit", "account-disabled"],
+        line: str,
+        *,
+        since: float | None = None,
+    ) -> None:
+        """Keep the first fatal sighting of this epoch, and close the readiness gate.
+
+        `since` is the child's spawn time. A record older than that is evidence about a
+        previous child: it keeps gating (the lane stays unserviceable while a confirmation
+        restart is coming up), but it must not make the *new* child look fatal before it has
+        printed anything of its own -- which is what made the first version "confirm" a
+        condition by re-reading the old line instead of observing the new process.
+
+        A sighting from a child spawned after a restart was spent is the confirmation, so it
+        is recorded afresh and `failure_confirmed` latches.
+        """
+        current = self._failure
+        if current is not None and (since is None or current.at >= since):
+            # The same generation said it twice. Late duplicates are not a confirmation; only
+            # evidence from after the confirmation restart is.
+            if self._failure_restarts >= 1:
+                self._failure_confirmed = True
+            return
+        self._failure = WrapperFailure(kind=kind, line=line, at=time.time())
+        if self._failure_restarts >= 1:
+            # Seen again after the one restart that was meant to disprove it: this is the
+            # confirmation, and nothing restarts a third time.
+            self._failure_confirmed = True
+        # In-flight rips wait on this signal; a lane that has announced a condition it
+        # cannot serve through is unavailable now, not when its process eventually exits.
+        self._unavailable.set()
+        self._emit(
+            "the wrapper reported a condition a restart cannot fix ("
+            + FAILURE_LABELS[kind]
+            + "); automatic restarts will stop after one confirmation attempt"
+        )
+
     # -- lifecycle ----------------------------------------------------------
 
     async def start(self) -> None:
@@ -496,7 +699,24 @@ class WrapperSupervisor:
         be one of the 19-second startups the spike measured, and respawning it would turn a
         slow start into an infinite one. An occupied port or a missing binary is reported
         immediately, because retrying either changes nothing.
+
+        **A manual start is a new epoch.** It is the operator's assertion that the outside
+        condition changed, so the retained fatal reason from the old epoch is cleared here
+        and nowhere else -- and it is serialised, because two starts racing each other were
+        two watchers on one child and one budget spent twice.
         """
+        async with self._start_lock:
+            self._failure = None
+            self._failure_restarts = 0
+            self._failure_confirmed = False
+            if self.running:
+                # Start on a live lane that had been gated is the operator overriding the
+                # alarm: clear the unavailability signal too, or the scheduler's guard would
+                # keep cancelling rips against a lane that is answering again.
+                self._unavailable.clear()
+            await self._start_unlocked()
+
+    async def _start_unlocked(self) -> None:
         if self.running:
             return
         self._restarts_used = 0
@@ -612,6 +832,13 @@ class WrapperSupervisor:
         """
         if not self._adopted:
             await self._unavailable.wait()
+            if self._failure is not None:
+                # The lane is not coming back on its own: returning `down` would make the
+                # parked job say "the process exited" when the operator can see the Apple
+                # dialog. The scheduler carries this detail onto the parked row.
+                return Readiness(
+                    kind="fatal", regions=(), detail=self.failure_detail
+                )
             return Readiness(kind="down", regions=(), detail="the wrapper process exited")
 
         while not self._unavailable.is_set():
@@ -1122,6 +1349,14 @@ class WrapperSupervisor:
 
         while True:
             await self._raise_if_dead()
+            # The evidence can arrive while the child is still starting as well as after it
+            # is up, and it is a fact about the lane rather than about this attempt. The
+            # dialog is printed before the payload gives up, so checking here is what makes
+            # the failure specific even when the next thing that happens is an exit.
+            if self._failure is not None and (
+                self._service is None or self._failure.at >= self._service.spawned_at
+            ):
+                raise FatalWrapperState(self.failure_detail)
             probe = await self._probe_status(self._bound_port)
             last_detail = probe.detail
             if probe.usable:
@@ -1172,6 +1407,19 @@ class WrapperSupervisor:
         if child is None or child.alive:
             return
         await self._drain_pump(child)
+        # The dialog is printed *before* the exit, so a death and a fatal Apple state arrive
+        # together. Reporting the death as a retryable one here would spend the restart budget
+        # proving what the dialog already said; the specific failure is the answer.
+        self._classify_tail(child)
+        if self._failure is not None and self._failure.at >= child.spawned_at:
+            if self._failure.exit_code is None:
+                self._failure = WrapperFailure(
+                    kind=self._failure.kind,
+                    line=self._failure.line,
+                    at=self._failure.at,
+                    exit_code=child.proc.returncode,
+                )
+            raise FatalWrapperState(self.failure_detail)
         raise _ChildExited(
             f"the wrapper launcher (pid {child.proc.pid}) exited with code "
             f"{child.proc.returncode} before the wrapper was ready."
@@ -1181,6 +1429,16 @@ class WrapperSupervisor:
     # -- the crash watcher --------------------------------------------------
 
     def _start_watching(self) -> None:
+        previous = self._watch
+        if (
+            previous is not None
+            and not previous.done()
+            and previous is not asyncio.current_task()
+        ):
+            # One watcher per serving child. Without this a manual start during the old
+            # watcher's backoff left two tasks watching two generations of child, and the
+            # budget was spent twice for one lane.
+            previous.cancel()
         self._watch = asyncio.create_task(
             self._watch_service(), name="wrapper-lite-watch"
         )
@@ -1207,16 +1465,47 @@ class WrapperSupervisor:
             return
         if self._stopping or child is not self._service:
             return
+        # Drain before classifying: the pipe still holds the child's last words at the
+        # instant it exits, and a dialog printed immediately before an exit is exactly the
+        # evidence this watcher exists to keep. `_raise_if_dead` drains for the same reason;
+        # this path did not, so a dialog could still have been in the pump when the generic
+        # message was written.
+        await self._drain_pump(child)
+        self._classify_tail(child)
+        if self._failure is not None and self._failure.exit_code is None:
+            self._failure = WrapperFailure(
+                kind=self._failure.kind,
+                line=self._failure.line,
+                at=self._failure.at,
+                exit_code=child.proc.returncode,
+            )
         self._unavailable.set()
         self._emit(
             f"the wrapper exited unexpectedly with code {child.proc.returncode}; it is no "
             f"longer running.{self._diagnose_tail(child)}"
+            + (f" {self.failure_detail}" if self._failure is not None else "")
         )
         await self._restart_after_crash()
 
     async def _restart_after_crash(self) -> None:
         while not self._stopping:
-            if self._restarts_used >= self._max_restarts:
+            if self._failure is not None and (
+                self._failure_confirmed
+                or self._failure_restarts >= 1
+                # The confirmation restart is a restart like any other and cannot push the
+                # spawn count past `max_restarts`: the budget is what bounds this supervisor's
+                # children, and a parser does not get to make it conditional.
+                or self._restarts_used >= self._max_restarts
+            ):
+                self._service = None
+                self._unavailable.set()
+                self._emit(
+                    "the wrapper will not be restarted again: "
+                    + self.failure_detail
+                    + " Use Start once the condition above is cleared."
+                )
+                return
+            if self._failure is None and self._restarts_used >= self._max_restarts:
                 self._service = None
                 self._emit(
                     f"the wrapper will not be restarted: the automatic restart budget is "
@@ -1226,11 +1515,23 @@ class WrapperSupervisor:
                 )
                 return
             attempt = self._restarts_used + 1
+            if self._failure is not None:
+                # One restart, labelled as what it is: a confirmation attempt rather than a
+                # recovery attempt. Restarting cannot free a device slot; what it can do is
+                # show whether this dialog is deterministic, and that answer is worth 0.5 s
+                # and one dialog rather than a parser trusted on sight.
+                self._failure_restarts += 1
+                self._emit(
+                    f"one confirmation restart in {self._backoff(attempt):.1f}s: the "
+                    f"condition above is Apple-side, so this is to check it reproduces, "
+                    f"not to fix it"
+                )
             delay = self._backoff(attempt)
-            self._emit(
-                f"restarting the wrapper in {delay:.1f}s "
-                f"(automatic restart {attempt} of {self._max_restarts})"
-            )
+            if self._failure is None:
+                self._emit(
+                    f"restarting the wrapper in {delay:.1f}s "
+                    f"(automatic restart {attempt} of {self._max_restarts})"
+                )
             await asyncio.sleep(delay)
             if self._stopping:
                 return
@@ -1238,11 +1539,21 @@ class WrapperSupervisor:
             try:
                 await self._ensure_child()
                 await self._wait_ready()
+            except FatalWrapperState as exc:
+                # The confirmation attempt met the same condition. The loop's next pass sees
+                # `_failure_restarts >= 1` and latches, so nothing restarts a third time.
+                self._emit(f"the confirmation attempt met the same condition: {exc}")
+                await self._shutdown_service()
+                continue
             except SupervisorError as exc:
                 self._emit(f"automatic restart {attempt} did not work: {exc}")
                 await self._shutdown_service()
                 continue
             self._unavailable.clear()
+            # The lane serves again, so it is not unserviceable *now*; the fatal bookkeeping
+            # is deliberately not reset, because a dialog that returns after a restart is
+            # the confirmation that latches it.
+            self._failure = None
             self._emit(
                 f"the wrapper is serving again on {self._status_url()} "
                 f"(pid {self.pid}, port {self._bound_port})"
@@ -1282,7 +1593,9 @@ class WrapperSupervisor:
                     line, child.partial = child.partial.split("\n", 1)
                     self._deliver(child, line.rstrip("\r"))
                     self._check_2fa(child, line)
+                    self._check_fatal(child, line)
                 self._check_2fa(child, child.partial)
+                self._check_fatal(child, child.partial)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - deliberate: see the docstring
@@ -1335,6 +1648,43 @@ class WrapperSupervisor:
             # measured from.
             child.twofa_seen_at = time.time()
             child.twofa_event.set()
+
+    def _check_fatal(self, child: _Child, text: str) -> None:
+        """Record a fatal Apple dialog, from the serving child only.
+
+        `child.label` and identity are both checked because the login child prints its own
+        dialogs: a rejected password shows an Apple dialog too, and it means "this login
+        attempt failed", not "this lane can never serve". Only the process that was brought
+        up to serve can take the lane out of service.
+
+        The *raw* line is matched and the *scrubbed* line is stored: `child.tail` holds
+        scrubbed text by construction, and a secret value cannot occur inside Apple's dialog
+        titles, but there is no reason to persist the unredacted form either.
+        """
+        if child.label != "service" or child is not self._service:
+            return
+        for marker, kind in FATAL_DIALOGS:
+            if marker in text:
+                self._record_failure(
+                    kind, self._scrub(text).strip(), since=child.spawned_at
+                )
+                return
+
+    def _classify_tail(self, child: _Child) -> None:
+        """A last chance at the tail, for a pump that was cancelled before it could run.
+
+        Called after `proc.wait()` and after `_drain_pump`, so the dialog the child printed
+        on its way out has already been delivered. Classification here is the same closed set
+        as the live path; it exists because a cancelled pump and a lost final line are the
+        two ways a dialog reaches the tail without passing `_check_fatal`.
+        """
+        if child is not self._service:
+            return
+        for line in child.tail:
+            for marker, kind in FATAL_DIALOGS:
+                if marker in line:
+                    self._record_failure(kind, line, since=child.spawned_at)
+                    return
 
     async def _drain_pump(self, child: _Child, timeout: float = 0.5) -> None:
         """Let the pump finish a child's output, without ever cancelling it.

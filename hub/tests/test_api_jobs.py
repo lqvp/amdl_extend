@@ -5500,6 +5500,10 @@ async def test_the_aggregate_status_is_one_wrapper_object_however_many_lanes(
         lane[1].regions = ["us"]
 
         body = (await http.get("/api/status")).json()
+        # `reason` and `device_id` are additive: the first is the machine key for a retained
+        # Apple-side fatal state (`None` on every healthy read), the second is the lane's
+        # Android id where one exists. The set stays exact so a field cannot appear by
+        # accident -- it just has two more members now.
         assert set(body["wrapper"]) == {
             "running",
             "adopted",
@@ -5509,6 +5513,8 @@ async def test_the_aggregate_status_is_one_wrapper_object_however_many_lanes(
             "ready",
             "problem",
             "detail",
+            "reason",
+            "device_id",
         }
         assert "lanes" not in body and "lanes" not in body["wrapper"]
         assert body["wrapper"]["running"] is True
@@ -5552,3 +5558,48 @@ async def test_a_lane_login_never_echoes_the_credentials(tmp_path, ripper):
         assert "s3cret-lane-pw" not in failed.text
         assert failed.json()["problem"] == "no-account"
         assert "login failed: bad password" in failed.json()["login_error"]
+
+
+def test_a_retained_fatal_reason_outranks_the_generic_not_running_detail():
+    """What the page says when a lane is down for a reason the operator can see.
+
+    `NOT_RUNNING_DETAIL` ("the reason is in the log below") is the fallback for a death with
+    no retained cause; it is also false once the 200-line pane has evicted the dialog. A
+    supervisor that kept the reason must win over it, and the machine-readable `reason` is
+    what lets the page pick a device-limit instruction instead of a login one.
+    """
+    from hub.api.wrapper import _wrapper_payload
+    from hub.wrapper_supervisor import Readiness, WrapperFailure
+
+    class _Fatal:
+        running = False
+        adopted = False
+        pid = None
+        bound_port = 0
+        device_id = "0123456789abcdef"
+        failure = WrapperFailure(
+            kind="device-limit", line="dialogHandler: Device limit reached", at=1.0, exit_code=1
+        )
+        failure_detail = "Apple's device limit for this account has been reached: ..."
+
+    payload = _wrapper_payload(_Fatal(), Readiness(kind="down", regions=(), detail=""))
+    assert payload["reason"] == "device-limit"
+    assert payload["problem"] == "unavailable"
+    assert payload["ready"] is False
+    assert payload["detail"] == _Fatal.failure_detail
+    assert payload["device_id"] == "0123456789abcdef"
+
+    class _Plain:
+        running = False
+        adopted = False
+        pid = None
+        bound_port = 0
+        device_id = None
+        failure = None
+        failure_detail = ""
+
+    from hub.api.wrapper import NOT_RUNNING_DETAIL
+
+    plain = _wrapper_payload(_Plain(), Readiness(kind="down", regions=(), detail=""))
+    assert plain["detail"] == NOT_RUNNING_DETAIL
+    assert plain["reason"] is None
