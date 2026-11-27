@@ -197,14 +197,18 @@ async def test_every_route_but_health_requires_a_session(running):
     # endpoints bring the HTTP inventory to 32, `POST /api/jobs/cancel` to 33, and `GET
     # /api/jobs/export` to 34, and `DELETE /api/jobs/pending` to 35.
     #
+    # 35 -> 42 adds the bounded active page (`GET /api/jobs/active`), which the queue
+    # window's cursor addresses. It is a route of its own so the unbounded `/api/jobs`
+    # listing keeps its meaning for every existing caller.
+    #
     # 35 -> 41 is the multi-lane surface, and it is six routes rather than one because a lane
     # has to be *addressable*: `GET /api/wrapper/lanes` lists them and the five actions
     # (`login`, `login/2fa`, `restart`, `start`, `stop`) are the un-suffixed set with the lane
     # in the path. That is deliberate -- the alternative is a `?lane=` parameter, which would
     # put the lane in a string nobody validates against the configured count, and these five
     # are exactly the routes whose un-suffixed forms must keep meaning lane 0.
-    assert len(table) == 41, (
-        f"the route table has {len(table)} entries, not 41: {table}. A new HTTP route is "
+    assert len(table) == 42, (
+        f"the route table has {len(table)} entries, not 42: {table}. A new HTTP route is "
         f"expected to change this number -- add it to OPEN_WITHOUT_A_SESSION only if it "
         f"genuinely has to be reachable without a session."
     )
@@ -1533,20 +1537,23 @@ async def test_a_job_that_is_not_there_is_a_404(authed):
 # --------------------------------------------------------------------------- #
 # GET /api/status
 # --------------------------------------------------------------------------- #
-async def test_status_reports_degraded_roots(authed, settings, tmp_path):
+async def test_status_reports_degraded_roots(running, authed, settings, tmp_path):
     """An unmounted drive must be *loud*.
 
     `loose` dedup against the surviving roots still works, so the failure mode without this
     is a quiet re-download of everything that lived on the missing drive.
     """
-    running = settings.library_roots + [tmp_path / "not-mounted"]
-    settings.library_roots = running
+    roots = settings.library_roots + [tmp_path / "not-mounted"]
+    settings.library_roots = roots
+    # The cache is lazy in tests (no autostart pre-warm); make it see the new root set.
+    await running.state.library_cache.refresh(force=True)
     response = await authed.get("/api/status")
     assert response.status_code == 200
     assert response.json()["library"]["degraded_roots"] == [str(tmp_path / "not-mounted")]
 
 
-async def test_status_reports_a_per_root_count_so_an_empty_mount_is_visible(authed, settings,
+async def test_status_reports_a_per_root_count_so_an_empty_mount_is_visible(running, authed,
+                                                                            settings,
                                                                             tmp_path):
     """The case `degraded_roots` cannot catch, and the reason this count is on `/api/status`.
 
@@ -1568,6 +1575,7 @@ async def test_status_reports_a_per_root_count_so_an_empty_mount_is_visible(auth
     (full / "other/9Lana").mkdir(parents=True)
     (full / "other/9Lana/t.m4a").write_bytes(b"")
     settings.library_roots = [empty, full]
+    await running.state.library_cache.refresh(force=True)
 
     library = (await authed.get("/api/status")).json()["library"]
 
@@ -1889,9 +1897,10 @@ async def test_status_summarises_the_queue(authed, settings):
     assert queue["total"] == 1
 
 
-async def test_status_counts_a_library_that_is_all_reachable(authed, library, tmp_path):
+async def test_status_counts_a_library_that_is_all_reachable(running, authed, library, tmp_path):
     (library / "toe/4pi").mkdir(parents=True)
     (library / "toe/4pi/t.m4a").write_bytes(b"")
+    await running.state.library_cache.refresh(force=True)
     body = (await authed.get("/api/status")).json()
     assert body["library"]["degraded_roots"] == []
     assert body["library"]["albums"] == 1
@@ -5733,3 +5742,59 @@ async def test_one_url_whose_expansion_raises_does_not_discard_the_rest(
     assert "Field required" not in body["problems"][0]["detail"], (
         "the problem detail should be the class and the first line, not a pydantic dump"
     )
+
+
+async def test_the_active_page_endpoint_slides_the_queue_window(
+    running, authed, settings
+):
+    """The client's "load more" asks for active rows *after* the cursor, not for everything.
+
+    `/api/jobs?status=queued` is the unbounded listing and stays that way; this route is the
+    bounded page the window's cursor addresses.
+    """
+    await authed.post("/api/jobs", json={"urls": [ALBUM_URL], "codec": "alac"})
+    await authed.post("/api/jobs", json={"urls": [ALBUM2_URL], "codec": "alac"})
+
+    first = await authed.get("/api/jobs/active?limit=1")
+    assert first.status_code == 200, first.text
+    body = first.json()
+    assert len(body["jobs"]) == 1
+    assert body["has_more"] is True
+    cursor = body["after_id"]
+    assert cursor == body["jobs"][0]["id"]
+
+    second = await authed.get(f"/api/jobs/active?limit=10&after_id={cursor}")
+    assert second.status_code == 200, second.text
+    page = second.json()
+    assert page["jobs"], "the cursor did not advance past the first page"
+    assert all(job["id"] > cursor for job in page["jobs"])
+    assert page["has_more"] is False
+
+
+async def test_a_shutdown_stops_the_pool_claiming_more_jobs(running, authed, settings):
+    """The drain waited for workers that kept claiming the next row -- 300 s, every stop.
+
+    With a 36k queue that is not a drain but the timeout every time, while the page is already
+    offline. In-flight jobs still finish; nothing new starts.
+    """
+    await authed.post("/api/jobs", json={"urls": [ALBUM_URL], "codec": "alac"})
+    running.state.stopping.set()
+
+    assert await running.state.run_one() is False
+    assert _store(settings).get(1).status == "queued"
+
+
+async def test_status_says_scanning_before_the_first_library_walk(running, authed):
+    """`albums: 0` with a healthy root is indistinguishable from an empty/unmounted library.
+
+    The first walk is minutes on the real tree, so the status answers `scanning: true` and
+    the page renders immediately; the banner must not treat that as a library problem.
+    """
+    running.state.library_cache._scan = None  # noqa: SLF001 - the first-boot state
+    running.state.library_cache._scanned_at = 0.0  # noqa: SLF001
+
+    body = (await authed.get("/api/status")).json()
+
+    assert body["library"]["scanning"] is True
+    assert body["library"]["albums"] == 0
+    assert body["library"]["degraded_roots"] == []

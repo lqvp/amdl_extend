@@ -227,6 +227,11 @@ messages in that family are catalogue facts -- the track is not available in the
 and the queue carries the client's reason verbatim; re-queueing will not change them.
 `AMD_CODEC_FALLBACK=0` keeps lossless-or-nothing behaviour.
 
+**"The queue page opens instantly even with a huge queue."** The table is a window (the
+oldest 500 active rows, plus the recent finished page) and the rest is paged in as it drains;
+the library count is a cached background walk, so it can read `scanning…` for about two
+minutes after a restart on a large collection. Reload the page to see the count once it lands.
+
 **"A very long paste."** The form sends URLs in chunks with progress, and the server expands
 several at once while isolating each URL's failure: one artist the catalogue answers
 incompletely is reported beside the links that queued, instead of turning the whole paste into
@@ -250,7 +255,7 @@ longer blocks it.
 ## Development
 
 ```bash
-cd hub && uv run pytest -v          # ~870 tests; `--collect-only -q` counts
+cd hub && uv run pytest -v          # ~880 tests; `--collect-only -q` counts
 ```
 
 `hub/` is the only code here we own. `AppleMusicDecrypt/` and `wrapper/` are upstream projects

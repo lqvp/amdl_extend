@@ -44,7 +44,14 @@ from pydantic import BaseModel, Field
 
 from hub.api import fail, guarded, is_authenticated
 from hub.events import SubscriberOverrun
-from hub.jobs import PARENT_TYPES, BatchRefused, BatchResult, Job, Leaf
+from hub.jobs import (
+    PARENT_TYPES,
+    QUEUE_WINDOW_ACTIVE,
+    BatchRefused,
+    BatchResult,
+    Job,
+    Leaf,
+)
 from hub.resolver import ResolveError, expand
 from hub.vendor import parse_apple_music_url
 
@@ -508,6 +515,29 @@ async def create_jobs(request: Request, body: _JobsBody | None = None) -> Respon
     return JSONResponse(body_out)
 
 
+@router.get("/api/jobs/active")
+async def list_active_jobs(
+    request: Request, after_id: int | None = None, limit: int = QUEUE_WINDOW_ACTIVE
+) -> dict:
+    """One page of active rows, for the queue table's "load more".
+
+    The page's initial window is bounded (the oldest 500); this is how the client extends it
+    as those rows drain, without ever asking for the whole 36k queue. It is a separate route
+    rather than `?status=` on `/api/jobs` because that one is the unbounded listing every
+    existing caller expects, and silently limiting it would be a different bug.
+    """
+    state = request.app.state
+    try:
+        page = state.jobs.active_page(after_id=after_id, limit=limit)
+    except ValueError as exc:
+        return fail(400, str(exc))
+    return {
+        "jobs": [job_to_dict(job) for job in page["jobs"]],
+        "has_more": page["has_more"],
+        "after_id": page["after_id"],
+    }
+
+
 def _default_language(state) -> str:
     """`region.language` from the client's own config, or `""` if it is not started."""
     language = getattr(state.ripper, "region_language", None)
@@ -593,6 +623,11 @@ async def list_jobs(request: Request, status: str | None = None, parent: str | N
             "history_has_more": window["history_has_more"],
             "history_before_id": window["history_before_id"],
             "counts": state.jobs.counts(),
+        # The cursor the client needs to ask for the next active page once this window
+        # drains. It is part of the snapshot because a reconnect must resume from the same
+        # place the page rendered, not from a fresh "everything".
+        "active_has_more": window["active_has_more"],
+        "active_after_id": window["active_after_id"],
         }
     try:
         jobs = state.jobs.list(status=status, parent_url=parent)

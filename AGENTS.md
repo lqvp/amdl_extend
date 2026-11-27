@@ -135,7 +135,7 @@ copy that the build ignores, so an edit made there cannot reach the image and
 cp .env.example .env && $EDITOR .env        # AMD_PASSWORD is required
 docker compose up -d --build
 docker compose logs -f amd-hub
-cd hub && uv run pytest -v                   # ~870 tests; `--collect-only -q` counts
+cd hub && uv run pytest -v                   # ~880 tests; `--collect-only -q` counts
 ```
 
 ### Verifying changes
@@ -200,6 +200,21 @@ cd hub && uv run pytest -v                   # ~870 tests; `--collect-only -q` c
   while it runs, and the lifespan logs
   `shutting down: finishing in-flight downloads ... up to 300s` so a slow stop does not read
   as a hang.
+- **The queue page is a window, not the queue.** `/queue` and the WebSocket snapshot carry
+  the oldest 500 active rows (the ones the queue runs next) plus the recent terminal page.
+  A 36k queue used to be rendered and streamed whole -- minutes of HTML and a frozen tab. The
+  page carries `history.active_after_id` / `active_has_more`; the client slides the window as
+  rows finish (`/api/jobs/active`), and frames outside the loaded window are ignored so the
+  table cannot grow back to the full queue.
+- **The library scan is 153 s on the real tree (6,513 albums), and it is never on a page's
+  critical path.** `LibraryScanCache` holds the last scan, refreshes it in the background
+  (TTL 300 s) and is pre-warmed at startup; `_library_summary` answers `scanning: true`
+  until it lands instead of reporting a library of zero. Only the library page/duplicates
+  and the manual rescan await a walk. The walk runs on a daemon thread so a stop is not held
+  by it.
+- **A shutdown stops new claims.** `_worker` checks `state.stopping` beside `queue_paused`;
+  without it a drain kept claiming the next row as each finished, which with a 36k queue is
+  the 300 s timeout on every stop rather than a real drain.
 - **`running` rows do not survive an ungraceful stop.** `JobStore.recover_interrupted` requeues
   them to `waiting` at boot: `claim_next` only takes `queued` and the API refuses to retry
   `running`, so without the sweep such a row displays as a download in progress for ever.

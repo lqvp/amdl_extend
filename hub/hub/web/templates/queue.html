@@ -264,24 +264,37 @@
 <details class="card" id="library-state" {% if library.degraded_roots %}open{% endif %}>
   <summary>
     <h2>Library</h2>
-    <span class="summary-state{% if library.degraded_roots %} bad{% endif %}">
-      {{- library.albums }} album directories
-      {%- if library.degraded_roots %} &middot; {{ library.degraded_roots | length }} root(s) unreadable{% endif -%}
-    </span>
+    {% if library.scanning %}
+      <span class="summary-state">scanning&hellip;</span>
+    {% else %}
+      <span class="summary-state{% if library.degraded_roots %} bad{% endif %}">
+        {{- library.albums }} album directories
+        {%- if library.degraded_roots %} &middot; {{ library.degraded_roots | length }} root(s) unreadable{% endif -%}
+      </span>
+    {% endif %}
   </summary>
-  <ul class="roots">
-    {% for root in library.roots %}
-      <li{% if root in library.degraded_roots %} class="bad"{% endif %}>
-        <code>{{ root }}</code>
-        {% if root in library.degraded_roots %}<strong>not readable</strong>{% endif %}
-      </li>
-    {% endfor %}
-  </ul>
-  {% if library.degraded_roots %}
-    <p class="error" role="alert">
-      Downloads continue and duplicates are still found against the roots that are there, but
-      a track that lived on a missing drive will be downloaded again.
+  {% if library.scanning %}
+    {#- The walk is 153 s on the real library. The page must not wait for it; saying so is
+        better than rendering "0 album directories", which reads as an empty/unmounted root. -#}
+    <p class="muted small" role="status">
+      The library walk takes about two minutes on a large collection. This page is already
+      usable; reload it for the counts once the scan finishes.
     </p>
+  {% else %}
+    <ul class="roots">
+      {% for root in library.roots %}
+        <li{% if root in library.degraded_roots %} class="bad"{% endif %}>
+          <code>{{ root }}</code>
+          {% if root in library.degraded_roots %}<strong>not readable</strong>{% endif %}
+        </li>
+      {% endfor %}
+    </ul>
+    {% if library.degraded_roots %}
+      <p class="error" role="alert">
+        Downloads continue and duplicates are still found against the roots that are there, but
+        a track that lived on a missing drive will be downloaded again.
+      </p>
+    {% endif %}
   {% endif %}
 </details>
 
@@ -317,6 +330,21 @@
       <strong>{% if wrapper.reason %}{{ reason_labels.get(wrapper.reason, wrapper.reason) }}.{% else %}Not downloading.{% endif %}</strong>
       {{ wrapper.detail }}
       <a href="#wrapper-state" data-action="open-wrapper-state">Open the wrapper card</a>
+    </p>
+  {% endif %}
+
+  {#- **The window, and why there is one.** A 36k queue used to be rendered and streamed in
+      full: minutes of HTML and a frozen tab. The server now sends the oldest 500 active rows
+      -- the ones the queue will run next, since claims are oldest-first -- plus the recent
+      terminal page. This element carries the cursor for the next page; the note and button
+      exist only when there is another page, and `app.js` slides the window as rows finish. -#}
+  <span id="queue-window" data-after-id="{{ history.active_after_id or '' }}"
+        data-has-more="{{ 'true' if history.active_has_more else 'false' }}"></span>
+  {% if history.active_has_more %}
+    <p id="queue-window-note" class="queue-window-note muted small">
+      Showing {{ jobs | length }} rows; the queue runs oldest first.
+      <button type="button" class="secondary" id="queue-load-more"
+              data-action="queue-load-more">Load more queued</button>
     </p>
   {% endif %}
 

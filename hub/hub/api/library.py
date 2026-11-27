@@ -9,12 +9,10 @@ same. The artist is the parent directory's name, following `library_scan._artist
 
 from __future__ import annotations
 
-import asyncio
-
 from fastapi import Query, Request
 
 from hub.api import guarded
-from hub.library_scan import LibraryScan, album_key, scan_roots
+from hub.library_scan import LibraryScan, album_key
 
 router = guarded()
 
@@ -33,7 +31,7 @@ async def library_listing(state, search: str | None = None) -> dict:
     lived on it. The counts are what make that visible, so they are in the response and on
     the page rather than only in a harness somebody has to remember to run.
     """
-    scan = await asyncio.to_thread(scan_roots, state.settings.library_roots)
+    scan = await state.library_cache.current() or await state.library_cache.refresh()
     albums = [_album_dict(scan, album) for album in scan.albums]
     query = (search or "").strip().casefold()
     filtered = [
@@ -93,12 +91,11 @@ async def artists(request: Request, q: str = Query(default="", max_length=200)) 
 async def scan(request: Request) -> dict:
     """A scan, and its result.
 
-    The scan endpoint is the API's "invalidate the walk cache" (「walk キャッシュ破棄」) --
-    and there is
-    nothing to invalidate, because no walk is ever held. So it is a scan on demand, which is
-    the useful half of the same idea: an operator who has just plugged a drive in can check
-    that the hub sees it without waiting for the next page load.
+    The scan endpoint is the manual rescan: it *forces* the shared cache to walk now rather
+    than waiting for its five-minute refresh, which is the useful half of "invalidate" for an
+    operator who has just plugged a drive in and wants to see it immediately.
     """
+    await request.app.state.library_cache.refresh(force=True)
     listing = await library_listing(request.app.state)
     return {"roots": listing["roots"], "degraded_roots": listing["degraded_roots"],
             "per_root": listing["per_root"], "albums": len(listing["albums"])}
@@ -180,7 +177,7 @@ def duplicate_candidates(scan: LibraryScan) -> list[dict]:
 
 @router.get("/api/library/duplicates")
 async def duplicates(request: Request) -> dict:
-    scan = await asyncio.to_thread(scan_roots, request.app.state.settings.library_roots)
+    scan = await request.app.state.library_cache.current() or await request.app.state.library_cache.refresh()
     candidates = duplicate_candidates(scan)
     warning = (
         "Candidates are based on normalized album and track names. Matching names do not "

@@ -33,6 +33,7 @@ from hub.auth import SessionStore
 from hub.config import Settings
 from hub.events import EventBroker, RecentLog
 from hub.jobs import JobStore
+from hub.library_cache import LibraryScanCache
 from hub.ripper_host import RipperHost
 from hub.wrapper_pool import WrapperPool
 from hub.wrapper_supervisor import LoginChallenge, WrapperSupervisor
@@ -83,6 +84,11 @@ class HubState:
 
     templates: Jinja2Templates
     """One Jinja environment per app; a fresh one per request would re-compile."""
+
+    library_cache: LibraryScanCache
+    """The shared library scan. The walk is 153 s on the real library, so the page and
+    `/api/status` read the last result and refresh it in the background; only a manual
+    rescan (or the first boot) waits for it."""
 
     # -- the scheduler driving surface (bound by create_app right after build) --
     # Partials over `state` itself, so the binding is the one legal moment after

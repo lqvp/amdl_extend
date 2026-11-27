@@ -1961,3 +1961,60 @@ def test_switch_codec_requeues_only_the_running_row(tmp_path):
             store.switch_codec(9999, "aac")
     finally:
         store.close()
+
+
+def test_queue_window_is_bounded_and_carries_the_next_page_cursor(tmp_path):
+    """The page and the WebSocket snapshot are a window, not the whole active queue.
+
+    A 36k queue was materialised in full on every `/queue` and every reconnect; the window is
+    the oldest rows (the next to run) plus the recent terminal page, and the cursor is what
+    the client asks the next page with.
+    """
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    try:
+        leaves = [
+            Leaf(
+                adam_id=str(index), title=f"t{index}", album_name="A", artist_name="X",
+                codec="alac", language="ja",
+                url="https://music.apple.com/jp/album/x/1", storefront="jp",
+            )
+            for index in range(1, 6)
+        ]
+        store.create_batch("https://music.apple.com/jp/album/x/1", "album", leaves, force=False)
+
+        window = store.queue_window(active_limit=3, terminal_limit=2)
+        delivered = [job.id for job in window["jobs"]]
+
+        # Oldest first; the next page is strictly after the cursor.
+        assert delivered == [1, 2, 3]
+        assert window["active_has_more"] is True
+        assert window["active_after_id"] == 3
+
+        page = store.active_page(after_id=window["active_after_id"], limit=3)
+        assert [job.id for job in page["jobs"]] == [4, 5]
+        assert page["has_more"] is False
+        assert page["after_id"] == 5
+    finally:
+        store.close()
+
+
+def test_queue_window_reports_no_cursor_when_the_queue_fits(tmp_path):
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    try:
+        store.create_batch(
+            "https://music.apple.com/jp/album/x/1",
+            "album",
+            [
+                Leaf(
+                    adam_id="1", title="t", album_name="A", artist_name="X", codec="alac",
+                    language="ja", url="https://music.apple.com/jp/album/x/1", storefront="jp",
+                )
+            ],
+            force=False,
+        )
+        window = store.queue_window(active_limit=500, terminal_limit=100)
+        assert window["active_has_more"] is False
+        assert window["active_after_id"] == 1
+        assert len(window["jobs"]) == 1
+    finally:
+        store.close()

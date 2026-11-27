@@ -37,6 +37,7 @@ DECLARED = frozenset(
         "jobs",
         "jobs_counts",
         "leaves",
+        "library_cache",
         "loop",
         "pending_2fa",
         "progress_seen",

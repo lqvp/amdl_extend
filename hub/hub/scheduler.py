@@ -207,6 +207,13 @@ async def _worker(
         # claiming anything else.
         if state.queue_paused:
             return ran
+        # **A shutdown is a claim barrier too.** Without this, the drain waited for
+        # `run_pool`'s workers, which kept claiming the next row as each finished -- with a
+        # 36k queue that is not a 300 s drain but a 300 s timeout every stop, and the page
+        # is already offline while it runs. The in-flight jobs still finish; nothing new
+        # starts.
+        if state.stopping.is_set():
+            return ran
         # `exclude`, not "claim it and put it back". Releasing a row makes it the lowest
         # eligible id again, so the next claim hands it straight back, and both this call and
         # the release that preceded it are synchronous -- a worker that kept re-claiming

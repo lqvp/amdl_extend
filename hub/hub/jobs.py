@@ -98,6 +98,11 @@ from typing import Literal
 # pinned to each other by a test in `tests/test_jobs.py` rather than by string interpolation,
 # so a status added here without being added to the index cannot pass unnoticed.
 ACTIVE_STATUSES: frozenset[str] = frozenset({"queued", "waiting", "running"})
+
+#: How many active rows one queue window carries. The oldest ones, because claims are
+#: oldest-first. 500 rows is a page that renders and streams in well under a second; a 36k
+#: queue used to be sent whole, which is minutes of HTML and a frozen tab.
+QUEUE_WINDOW_ACTIVE = 500
 TERMINAL_STATUSES: frozenset[str] = frozenset({"done", "failed", "skipped", "cancelled"})
 JOB_STATUSES: frozenset[str] = ACTIVE_STATUSES | TERMINAL_STATUSES
 
@@ -1070,18 +1075,32 @@ class JobStore:
         counts["total"] = sum(counts.values())
         return counts
 
-    def queue_window(self, terminal_limit: int = 100) -> dict:
-        """All active rows plus only the newest `terminal_limit` terminal rows.
+    def queue_window(
+        self, terminal_limit: int = 100, active_limit: int = QUEUE_WINDOW_ACTIVE
+    ) -> dict:
+        """A bounded window of active work plus the newest terminal rows.
 
-        Active work is never hidden behind history pagination. Finished rows use a stable id
-        cursor and the returned page is ordered oldest-first like the main queue table.
+        **Bounded, and that is the fix for a queue of tens of thousands.** This used to return
+        *every* active row: a 36k queue became a page and a WebSocket snapshot of 36k rows,
+        which is minutes of HTML and a frozen tab before anyone can type. The window is the
+        oldest `active_limit` active rows -- the ones the queue will run next, since claims
+        are oldest-first -- and the client asks for the next page with the returned cursor as
+        the current window drains. Finished rows keep their own stable id cursor.
+
+        `active_after_id` is the last included active id and `active_has_more` says whether
+        there is another page; both are None/False when the whole active queue fits.
         """
         if not 1 <= terminal_limit <= 1000:
             raise ValueError("terminal_limit must be between 1 and 1000")
+        if not 1 <= active_limit <= 5000:
+            raise ValueError("active_limit must be between 1 and 5000")
         active, active_params = _status_in(ACTIVE_STATUSES)
         active_rows = self._conn.execute(
-            f"SELECT * FROM job WHERE {active} ORDER BY id", active_params
+            f"SELECT * FROM job WHERE {active} ORDER BY id LIMIT ?",
+            (*active_params, active_limit + 1),
         ).fetchall()
+        active_has_more = len(active_rows) > active_limit
+        active_rows = active_rows[:active_limit]
         finished, finished_params = _status_in(TERMINAL_STATUSES)
         terminal_rows = self._conn.execute(
             f"SELECT * FROM job WHERE {finished} ORDER BY id DESC LIMIT ?",
@@ -1096,6 +1115,32 @@ class JobStore:
             "jobs": all_jobs,
             "history_has_more": has_more,
             "history_before_id": min((row["id"] for row in recent), default=None),
+            "active_has_more": active_has_more,
+            "active_after_id": active_rows[-1]["id"] if active_rows else None,
+        }
+
+    def active_page(self, *, after_id: int | None = None, limit: int = QUEUE_WINDOW_ACTIVE) -> dict:
+        """One page of active rows after `after_id`, for the client's "load more".
+
+        Same ordering and cursor as the window's own page, so the two cannot disagree about
+        what is next. `has_more` is decided with the usual `limit + 1` row.
+        """
+        if not 1 <= limit <= 5000:
+            raise ValueError("limit must be between 1 and 5000")
+        where, params = _status_in(ACTIVE_STATUSES)
+        if after_id is not None:
+            where += " AND id > ?"
+            params.append(after_id)
+        rows = self._conn.execute(
+            f"SELECT * FROM job WHERE {where} ORDER BY id LIMIT ?",
+            (*params, limit + 1),
+        ).fetchall()
+        has_more = len(rows) > limit
+        page = rows[:limit]
+        return {
+            "jobs": [_job_from_row(row) for row in page],
+            "has_more": has_more,
+            "after_id": page[-1]["id"] if page else after_id,
         }
 
     def history_page(self, *, before_id: int | None = None, limit: int = 100) -> dict:

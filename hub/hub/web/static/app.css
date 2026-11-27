@@ -859,6 +859,7 @@ button.group-toggle:hover { color: var(--text); border-color: var(--line); filte
 }
 .queue-blocked.fatal { border-left-color: var(--bad); }
 .queue-blocked strong { margin-right: var(--sp-1); }
+.queue-window-note { margin: 0 0 var(--sp-3); }
 .queue-blocked a { white-space: nowrap; }
 #health-banner .health-headline { margin-right: var(--sp-1); }
 #health-banner a { color: var(--accent-ink); font-weight: 600; }

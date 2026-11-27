@@ -235,6 +235,14 @@
       nodes.push(p);
     }
     if (body && body.library) {
+      if (body.library.scanning) {
+        // The walk is minutes on a large library and the page no longer waits for it. Say
+        // that instead of rendering "0 albums" as an empty root, and ask again until it lands.
+        var scanning = el("p", "muted small", "Scanning the library\u2026");
+        scanning.setAttribute("role", "status");
+        nodes.push(scanning);
+        scheduleStatusRefresh();
+      } else {
       var roots = (body.library.degraded_roots || []).concat(
         (body.library.per_root || [])
           .map(function (count, index) {
@@ -248,11 +256,25 @@
         p.textContent = "ライブラリルートに問題があります: " + root;
         nodes.push(p);
       });
+      }
     }
     if (!nodes.length) return null;
     var box = el("div", "health-banner-messages");
     nodes.forEach(function (n) { box.appendChild(n); });
     return box;
+  }
+
+  var statusRetryTimer = null;
+  function scheduleStatusRefresh() {
+    /* One retry at a time; it re-arms itself only while the scan is still running. */
+    if (statusRetryTimer) return;
+    statusRetryTimer = window.setTimeout(function () {
+      statusRetryTimer = null;
+      fetch("/api/status", { credentials: "same-origin" })
+        .then(function (response) { return response.ok ? response.json() : null; })
+        .then(function (body) { if (body) updateHealthBanner(body); })
+        .catch(function () { scheduleStatusRefresh(); });
+    }, 10000);
   }
 
   function updateHealthBanner(body) {
@@ -295,6 +317,14 @@
   var queueEmpty = document.getElementById("queue-empty");
   var queueNoResults = document.getElementById("queue-no-results");
   var queueSummary = document.getElementById("queue-summary");
+  var queueWindow = document.getElementById("queue-window");
+  var queueLoadMore = document.getElementById("queue-load-more");
+  var activeCursor = queueWindow && queueWindow.dataset.afterId
+    ? Number(queueWindow.dataset.afterId)
+    : null;
+  var activeHasMore = Boolean(queueWindow && queueWindow.dataset.hasMore === "true");
+  var loadingMore = false;
+  var loadMoreTimer = null;
   var jobs = new Map();
   var jobRevisions = new Map();
   var queueCounts = null;
@@ -944,6 +974,69 @@
     }, 250);
   }
 
+  /* The queue table is a **window** of the active rows, oldest first, plus the recent
+   * terminal page. A 36k queue rendered and streamed whole was minutes of HTML and a frozen
+   * tab. As the window's rows finish, `scheduleLoadMore` slides it forward with the cursor the
+   * page and the snapshot carry, so the table always shows the work the queue will run next
+   * without ever materialising the whole list. "Load more" is the manual fallback when a
+   * failure or a long pause left a gap.
+   */
+  function activeRowCount() {
+    var count = 0;
+    jobs.forEach(function (job) {
+      if (job.status === "queued" || job.status === "waiting" || job.status === "running") {
+        count += 1;
+      }
+    });
+    return count;
+  }
+
+  function syncWindowCursor() {
+    if (!queueWindow) return;
+    queueWindow.dataset.afterId = activeCursor === null ? "" : String(activeCursor);
+    queueWindow.dataset.hasMore = activeHasMore ? "true" : "false";
+  }
+
+  function scheduleLoadMore() {
+    if (!activeHasMore || loadingMore || loadMoreTimer) return;
+    loadMoreTimer = window.setTimeout(function () {
+      loadMoreTimer = null;
+      if (!activeHasMore || loadingMore) return;
+      // Fill only when the table is running low; otherwise the next completion will ask.
+      if (activeRowCount() < 150) loadMoreActive();
+    }, 500);
+  }
+
+  function loadMoreActive() {
+    if (!activeHasMore || loadingMore) return Promise.resolve();
+    loadingMore = true;
+    var url =
+      "/api/jobs/active?limit=500" +
+      (activeCursor !== null ? "&after_id=" + activeCursor : "");
+    return requestJson(url)
+      .then(function (result) {
+        if (!result.ok || !result.data) return;
+        (result.data.jobs || []).forEach(function (job) { upsertRow(job); });
+        activeCursor = result.data.after_id === undefined ? activeCursor : result.data.after_id;
+        activeHasMore = Boolean(result.data.has_more);
+        syncWindowCursor();
+        if (!activeHasMore) {
+          if (queueLoadMore) queueLoadMore.hidden = true;
+          var note = document.getElementById("queue-window-note");
+          if (note) note.textContent = "The whole active queue is shown.";
+        }
+        sortQueueRows();
+        updateQueueSummary();
+        applyQueueFilters();
+      })
+      .catch(function () {
+        /* The manual button is still there: a failed page is a retry, not lost data. */
+      })
+      .finally(function () {
+        loadingMore = false;
+      });
+  }
+
   // -- the stream ---------------------------------------------------------
 
   /* The log pane is `aria-live`, and it is also the only thing on the page that grows
@@ -1092,6 +1185,11 @@
         var reconnectingWithHistory = historyLoadedIds.size > 0;
         updateHistoryWindow(payload, reconnectingWithHistory);
         queueCounts = payload.counts || queueCounts;
+        if (payload.active_after_id !== undefined) {
+          activeCursor = payload.active_after_id;
+          activeHasMore = Boolean(payload.active_has_more);
+          syncWindowCursor();
+        }
         if (payload.queue_paused !== undefined) setQueuePaused(payload.queue_paused);
         replaceRows(payload.jobs || []);
         if (queueCounts) updateQueueSummary();
@@ -1114,10 +1212,22 @@
       case "job": {
         var previousJob = jobs.get(payload.job.id);
         var statusChanged = !previousJob || previousJob.status !== payload.job.status;
+        if (
+          !previousJob &&
+          activeCursor !== null &&
+          Number(payload.job.id) > Number(activeCursor)
+        ) {
+          /* Outside the window this tab has loaded. The scheduler publishes every row it
+           * touches, and adding each one would rebuild the 36k page the window exists to
+           * avoid. Counts still move; the row appears when "Load more" reaches it. */
+          if (statusChanged) refreshQueueCounts();
+          break;
+        }
         upsertRow(payload.job);
         if (statusChanged) {
           noteFinish(payload.job, Date.now());
           refreshQueueCounts();
+          if (FINISHED_STATUSES.indexOf(payload.job.status) !== -1) scheduleLoadMore();
         }
         break;
       }
@@ -1127,7 +1237,7 @@
         (payload.created || []).forEach(function (id) {
           if (!jobs.has(id)) log("queued job #" + id);
         });
-        hydrateJobs(payload.created || []);
+        hydrateJobs((payload.created || []).slice(0, 300));
         refreshQueueCounts();
         break;
       case "deleted":
@@ -1271,6 +1381,8 @@
 
     if (action === "queue-load-history") {
       loadHistory();
+    } else if (action === "queue-load-more") {
+      loadMoreActive();
     } else if (action === "filter-status") {
       var selectedStatus = target.dataset.status;
       if (queueStatus && selectedStatus) {
@@ -1807,7 +1919,7 @@
             summary.push(totals.problems.length + " link(s) need attention above");
           }
           if (!summary.length) summary.push("No new jobs were added");
-          return hydrateJobs(totals.created).then(function () {
+          return hydrateJobs(totals.created.slice(0, 300)).then(function () {
             setEnqueueFeedback(
               summary.join(" · ") + ". The queue below is up to date."
             );

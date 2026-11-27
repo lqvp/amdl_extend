@@ -40,6 +40,7 @@ from hub.auth import SessionStore
 from hub.config import Settings, load_settings
 from hub.events import EventBroker
 from hub.jobs import JobStore, Progress
+from hub.library_cache import LibraryScanCache
 from hub.ripper_host import RipperHost
 from hub.scheduler import (
     DRAIN_TIMEOUT_SECONDS,
@@ -160,6 +161,13 @@ def create_app(
         state.loop = asyncio.get_running_loop()
         try:
             if autostart:
+                # The library walk is 153 s on the real tree. Start it now, in the background,
+                # so the first page can render immediately from the (initially empty) cache
+                # instead of waiting; `_library_summary` says "scanning" until it lands. Tests
+                # build their library around the app and call the library endpoints, which
+                # refresh on demand, so they do not need (or want) this pre-warm.
+                state.library_cache.refresh_in_background()
+
                 # The vendor's write target and the hub's scan roots must overlap before any
                 # long-lived process is started. Otherwise downloads can silently accumulate
                 # in a tree that deduplication never scans.
@@ -240,6 +248,8 @@ def create_app(
                 with contextlib.suppress(Exception):
                     await _stop_lane_router(state)
             with contextlib.suppress(Exception):
+                await state.library_cache.close()
+            with contextlib.suppress(Exception):
                 state.jobs.close()
 
     # `openapi_url=None` and not just `docs_url`/`redoc_url`. The latter two disable the
@@ -299,6 +309,7 @@ def create_app(
         sessions=SessionStore(secret=resolved.session_secret),
         broker=EventBroker(),
         jobs=JobStore(resolved.db_path),
+        library_cache=LibraryScanCache(lambda: resolved.library_roots),
         leaves=LeafRegistry(),
         expansions=ExpansionRegistry(),
         ripper_config_path=config_path,

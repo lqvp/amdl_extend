@@ -22,7 +22,6 @@ Three things live here, and none of them belongs to a particular resource:
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -40,7 +39,6 @@ from starlette.requests import HTTPConnection
 # wrong file entirely.
 from hub import auth as hub_auth
 from hub.jobs import PARENT_TYPES
-from hub.library_scan import scan_roots
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 TEMPLATES_DIR = WEB_DIR / "templates"
@@ -618,8 +616,10 @@ async def library_page(request: Request) -> object:
 async def _library_summary(state) -> dict:
     """Roots, which of them could be read, and how many album directories each one has.
 
-    From a real `scan_roots` and nothing cached, because the walk is measured at
-    0.06 s and a stale "1 album found" on an unmounted drive is worse than a slow page.
+    From the shared scan cache. The walk is **153 s** on the real library (6,513 albums,
+    measured 2026-11-27), not the 0.06 s the fixtures suggested; running it per page load is
+    what made the queue take a minute to open. `scanning` is true only until the background
+    walk lands, and the banner treats that as "not yet known" rather than as emptiness.
 
     `per_root` is positional with `roots`, and it is here rather than only on the library page
     because `/api/status` is what an operator or a monitor reads: a drive that is not plugged
@@ -627,10 +627,23 @@ async def _library_summary(state) -> dict:
     nothing says so. `albums` alone cannot distinguish that from a full library; the
     per-root count can.
     """
-    scan = await asyncio.to_thread(scan_roots, state.settings.library_roots)
+    scan = await state.library_cache.current()
+    if scan is None:
+        # The first walk is still running. Say so rather than reporting a library of zero:
+        # zero albums with a healthy root is indistinguishable from an empty/unmounted one,
+        # and the health banner treats it as a problem. The page renders immediately; the
+        # next request (or the banner's retry) sees the real counts.
+        return {
+            "roots": [str(root) for root in state.settings.library_roots],
+            "degraded_roots": [],
+            "per_root": [],
+            "albums": 0,
+            "scanning": True,
+        }
     return {
         "roots": [str(root) for root in scan.roots],
         "degraded_roots": [str(root) for root in scan.degraded],
         "per_root": list(scan.per_root()),
         "albums": len(scan.albums),
+        "scanning": False,
     }

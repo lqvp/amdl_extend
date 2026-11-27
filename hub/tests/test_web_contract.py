@@ -239,8 +239,9 @@ async def test_a_scan_result_cannot_inject_markup_into_the_page(authed, running,
     assert "a title with &lt;b&gt;markup&lt;/b&gt;" in body
 
 
-async def test_the_queue_page_warns_about_a_degraded_root(authed, settings, tmp_path):
+async def test_the_queue_page_warns_about_a_degraded_root(running, authed, settings, tmp_path):
     settings.library_roots = settings.library_roots + [tmp_path / "gone"]
+    await running.state.library_cache.refresh(force=True)
     body = (await authed.get("/queue")).text
     assert "gone" in body
 
@@ -602,7 +603,7 @@ def test_enqueue_and_queue_actions_patch_rows_without_reloading():
     script = (root / "static/app.js").read_text(encoding="utf-8")
 
     assert 'id="enqueue-feedback"' in template
-    assert "return hydrateJobs(totals.created)" in script, (
+    assert "return hydrateJobs(totals.created.slice(0, 300))" in script, (
         "the chunked submit hydrates every id the chunks created, not one chunk's list"
     )
     assert "upsertIfUnchanged(result.data, cancelRevision)" in script
@@ -1578,3 +1579,23 @@ def test_the_enqueue_form_sends_a_long_paste_in_chunks():
     assert "var ENQUEUE_CHUNK = 8" in script
     assert "urls.slice(attempted, attempted + ENQUEUE_CHUNK)" in script
     assert "urls.slice(attempted)" in script, "a failed chunk has to go back into the form"
+
+
+def test_the_queue_is_rendered_as_a_window_with_a_load_more_cursor():
+    """The page and the snapshot carry a cursor, and the client slides the window with it.
+
+    Pinned as strings because the behavior is the browser's: the server tests cover the
+    bound, and these prove the page has the element and the script uses it.
+    """
+    script = (WEB / "static/app.js").read_text(encoding="utf-8")
+    template = (TEMPLATES_DIR / "queue.html").read_text(encoding="utf-8")
+
+    assert 'id="queue-window"' in template
+    assert 'data-action="queue-load-more"' in template
+    assert '"/api/jobs/active?limit=500"' in script
+    assert "function loadMoreActive()" in script
+    assert "function scheduleLoadMore()" in script
+    assert "Number(payload.job.id) > Number(activeCursor)" in script, (
+        "a frame outside the loaded window must not grow the table back to 36k rows"
+    )
+    assert "hydrateJobs(totals.created.slice(0, 300))" in script
