@@ -60,6 +60,11 @@ services:
     # and the container therefore has to run as root to match. Running as root inside an
     # unprivileged container is not the same thing as `privileged`, and the capabilities
     # below are still the docker defaults.
+    # PID 1 is the hub, and it does not reap every wrapper child (a stop once failed with a
+    # zombie PID that could not be killed). tini reaps and forwards signals; it changes no
+    # uid, capability or namespace fact.
+    init: true
+
     security_opt:
       # Both, and both are required. This is the measured answer to "can the rootless launcher
       # run as a child process in a container", not a guess:

@@ -161,12 +161,26 @@ def create_app(
         state.loop = asyncio.get_running_loop()
         try:
             if autostart:
-                # The library walk is 153 s on the real tree. Start it now, in the background,
-                # so the first page can render immediately from the (initially empty) cache
-                # instead of waiting; `_library_summary` says "scanning" until it lands. Tests
-                # build their library around the app and call the library endpoints, which
-                # refresh on demand, so they do not need (or want) this pre-warm.
-                state.library_cache.refresh_in_background()
+                # The library walk is 153 s on the real tree, on the same HDD the downloads
+                # write to. Pre-warm only when the queue is idle: after a restart with 22k
+                # queued rows, the walk would compete with the first downloads for two and a
+                # half minutes and the count is cosmetic. The queue page then says "scanning"
+                # until the library page or the manual rescan asks for a walk. Tests build
+                # their library around the app and call the library endpoints, which refresh
+                # on demand, so they do not need (or want) this pre-warm.
+                # The count is only a reason to skip an optional pre-warm. A store that is
+                # already closed (a shutdown/reopen test, or a repeated lifespan in one
+                # process) must not turn the decision into a failed startup.
+                try:
+                    active = state.jobs.counts()
+                except Exception:  # noqa: BLE001 - the pre-warm is optional, not the store
+                    active = {}
+                if not (
+                    active.get("queued", 0)
+                    + active.get("waiting", 0)
+                    + active.get("running", 0)
+                ):
+                    state.library_cache.refresh_in_background()
 
                 # The vendor's write target and the hub's scan roots must overlap before any
                 # long-lived process is started. Otherwise downloads can silently accumulate

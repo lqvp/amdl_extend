@@ -213,7 +213,9 @@ cd hub && uv run pytest -v                   # ~880 tests; `--collect-only -q` c
   a second tab sees the same numbers. The page refreshes it on its five-second beat; the
   series is built by `app.js` as plain SVG (no chart library, CSP unchanged).
 - **The library scan is 153 s on the real tree (6,513 albums), and it is never on a page's
-  critical path.** `LibraryScanCache` holds the last scan and is pre-warmed at startup;
+  critical path.** `LibraryScanCache` holds the last scan and is pre-warmed at startup only
+  when the queue is idle (a restart with rows queued would put the 153 s walk on the same HDD
+  as the first downloads);
   `_library_summary` answers `scanning: true` until it lands instead of reporting a library
   of zero, and — load-bearing — it reads `cache.scan` rather than calling `current()`, so
   the queue page's five-second refresh cannot start a walk on the same HDD the downloads are
