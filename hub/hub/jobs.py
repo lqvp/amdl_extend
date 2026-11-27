@@ -479,6 +479,12 @@ class JobStore:
             self._conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
             self._conn.execute("PRAGMA foreign_keys = ON")
             self._conn.execute("PRAGMA journal_mode = WAL")
+            # WAL's normal sync mode: a committed row survives a process crash, and only a
+            # host power cut can lose the last few commits (the database itself stays
+            # consistent). The queue is one person's links and the progress numbers are
+            # disposable, so the trade is worth it -- and it matters here because progress
+            # used to be written on every 0.1 s sample of every rip, each one an fsync.
+            self._conn.execute("PRAGMA synchronous = NORMAL")
             self._conn.execute(JOB_TABLE_SQL)
             self._conn.execute(DEDUPE_INDEX_SQL)
             self._conn.execute(STATUS_INDEX_SQL)
@@ -788,6 +794,26 @@ class JobStore:
         """
         return self._conn.execute(
             "UPDATE job SET status = 'queued' WHERE status = 'waiting'"
+        ).rowcount
+
+    def recover_interrupted(self) -> int:
+        """Requeue `running` rows left behind by a process that did not drain.
+
+        A graceful stop drains, so this normally matches nothing. The case it exists for is the
+        *un*graceful one -- `docker kill`, an OOM, a host power cut -- where the row says
+        `running` with no transfer behind it and no user action can clear it: `claim_next` only
+        takes `queued`, and `POST /api/jobs/{id}/retry` refuses `running` on the (correct, for a
+        live transfer) grounds that it is in flight. Without this sweep those rows display as
+        downloads that are still going for ever.
+
+        `waiting` rather than `queued` is deliberate: the job is being moved because the hub
+        lost it, not because the user asked, and `waiting` is the status the scheduler already
+        releases when a wrapper can serve. `started_at` is cleared so the row cannot claim a run
+        time it did not have.
+        """
+        return self._conn.execute(
+            "UPDATE job SET status = 'waiting', started_at = NULL, progress = NULL, "
+            "bytes_done = NULL, bytes_total = NULL WHERE status = 'running'"
         ).rowcount
 
     def any_with_status(self, statuses: Collection[str]) -> bool:

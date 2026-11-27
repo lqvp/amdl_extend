@@ -312,3 +312,22 @@ async def test_a_routed_request_never_reaches_a_lane_without_an_account(
         pool_module.WrapperSupervisor = original
         await lane0.stop()
         await lane1.stop()
+
+def test_the_lane_router_server_does_not_capture_sigterm():
+    """The router is a task inside the main server's lifespan; the signal is not its.
+
+    `uvicorn.Server.serve()` is `with self.capture_signals():`. Serving the router that way
+    installed its handler *after* the main server's, so SIGTERM stopped the router first --
+    and the 300 s drain that follows exists to let in-flight rips finish against a router
+    that was already gone. The override is the whole fix, so it is pinned here without
+    starting a server: the context manager must not touch the process's handler.
+    """
+    import signal
+
+    from hub.app import SilentRouterServer
+
+    server = SilentRouterServer.__new__(SilentRouterServer)
+    before = signal.getsignal(signal.SIGTERM)
+    with server.capture_signals():
+        assert signal.getsignal(signal.SIGTERM) is before
+    assert signal.getsignal(signal.SIGTERM) is before

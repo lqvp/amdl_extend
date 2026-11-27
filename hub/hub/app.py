@@ -31,6 +31,7 @@ from collections.abc import Sequence
 from functools import partial
 from pathlib import Path
 
+import uvicorn
 from fastapi import FastAPI
 
 from hub import api
@@ -40,7 +41,13 @@ from hub.config import Settings, load_settings
 from hub.events import EventBroker
 from hub.jobs import JobStore, Progress
 from hub.ripper_host import RipperHost
-from hub.scheduler import Scheduler, run_one, run_pool, scheduler_loop
+from hub.scheduler import (
+    DRAIN_TIMEOUT_SECONDS,
+    Scheduler,
+    run_one,
+    run_pool,
+    scheduler_loop,
+)
 from hub.state import HubState
 from hub.wrapper_pool import (
     WrapperPool,
@@ -189,12 +196,34 @@ def create_app(
                 #    says so; letting it propagate is what makes the container restart.
                 await state.ripper.start()
 
+                # 2b. A previous run that was killed rather than drained leaves rows in
+                #     `running` with no process behind them. Nothing else will ever move them:
+                #     `claim_next` only takes `queued` and the API refuses to retry `running`,
+                #     so without this sweep such a row displays as a download that is still
+                #     going, for ever. Requeueing is the same decision a wrapper crash makes.
+                recovered = state.jobs.recover_interrupted()
+                if recovered:
+                    publish_log(
+                        state,
+                        f"the previous run stopped with {recovered} job(s) mid-download; "
+                        f"they are queued again",
+                    )
+
                 # 3. The scheduler, last: it is the only thing that needs both.
                 state.scheduler = asyncio.create_task(Scheduler(state).run())
 
             yield
         finally:
             if state.scheduler is not None:
+                # Said out loud because the page is already unreachable: uvicorn closes
+                # :8080 before the lifespan runs, so a `docker stop` that takes 40 s looks
+                # like a hang unless the log says what it is waiting for.
+                publish_log(
+                    state,
+                    "shutting down: finishing in-flight downloads before the wrapper stops "
+                    f"(up to {DRAIN_TIMEOUT_SECONDS:.0f}s); the page is offline until this "
+                    "completes",
+                )
                 await Scheduler(state).drain()
             # The host second and only once, and only if it was ever started. `close()`
             # refuses while a rip is in flight, so `_drain` has already waited; and it
@@ -322,6 +351,23 @@ def _jobs_counts(state: HubState) -> dict[str, int]:
     return state.jobs.counts()
 
 
+class SilentRouterServer(uvicorn.Server):
+    """A `uvicorn.Server` that does not claim SIGTERM.
+
+    `Server.serve()` is `with self.capture_signals():`, and the lane router is created inside
+    the *main* server's lifespan -- so it installs its handler after the main one, wins the
+    signal, exits, restores the previous handler and re-raises SIGTERM. The main server then
+    closes :8080 and starts the drain, and the router that drain needs is already gone: every
+    in-flight `/key` during shutdown becomes a `ConnectError`, which is the retry storm the
+    log showed. The router is not the process; the signal belongs to the main server, and the
+    lifespan stops this one explicitly after the lanes (see `_stop_lane_router`).
+    """
+
+    @contextlib.contextmanager
+    def capture_signals(self):
+        yield
+
+
 def _start_lane_router(state: HubState):
     """Serve the lane router on the port the client's `config.toml` already names.
 
@@ -330,10 +376,8 @@ def _start_lane_router(state: HubState):
     The app is built from the pool so `/status` can ask the lanes which are ready rather than
     guessing from a port list.
     """
-    import uvicorn
-
     from hub.wrapper_pool import router_port
-    from hub.wrapper_router import LaneRouter, create_router_app
+    from hub.wrapper_router import LaneRouter, ReadinessView, create_router_app
 
     specs = state.supervisor.specs
     router = LaneRouter(
@@ -344,7 +388,14 @@ def _start_lane_router(state: HubState):
     #: once per request. `None` forces the first report.
     reported: dict[str, object] = {"ports": None}
 
-    async def ready_ports() -> list[int]:
+    #: One probe round at a time. The rip pool issues several calls per track concurrently, and
+    #: without coalescing each of them pays its own gather over every lane. This is not a
+    #: cache: a round that has finished is never reused, so a lane that logged out a moment ago
+    #: is still observed on the next request -- the readiness `scheduler` and the banner read
+    #: stays the one truth.
+    inflight: dict[str, asyncio.Future | None] = {"probe": None}
+
+    async def _probe_round() -> ReadinessView:
         # A lane whose account is logged in, which is the same gate `/status` reports on. A lane
         # that is up without a logged-in account answers `/key` with "missing music/dev token",
         # so it is **not** a routing candidate: sending a track there fails the download while
@@ -358,8 +409,10 @@ def _start_lane_router(state: HubState):
         )
         ports: list[int] = []
         state_by_lane: list[str] = []
+        states: dict[int, str] = {}
         for spec, verdict in zip(specs, verdicts, strict=True):
             state_by_lane.append(f"{spec.id}={verdict.kind}")
+            states[spec.port] = verdict.kind
             if verdict.kind == "serving":
                 ports.append(spec.port)
         if ports != reported["ports"]:
@@ -378,7 +431,16 @@ def _start_lane_router(state: HubState):
                     + ", ".join(state_by_lane)
                     + "), so requests are refused until one is logged in",
                 )
-        return ports
+        return ReadinessView(ports=ports, states=states)
+
+    async def ready_ports() -> ReadinessView:
+        pending = inflight["probe"]
+        if pending is None or pending.done():
+            pending = asyncio.ensure_future(_probe_round())
+            inflight["probe"] = pending
+        # Shielded: one caller's cancellation (a browser tab closing mid-request) must not
+        # cancel the probe the other rips are waiting on.
+        return await asyncio.shield(pending)
 
     app = create_router_app(router, ready_ports=ready_ports)
     config = uvicorn.Config(
@@ -389,7 +451,7 @@ def _start_lane_router(state: HubState):
         access_log=False,
         lifespan="off",
     )
-    server = uvicorn.Server(config)
+    server = SilentRouterServer(config)
     task = asyncio.create_task(server.serve())
     state.wrapper_router_task = task
     state.wrapper_router_client = router
@@ -430,8 +492,6 @@ def main() -> None:
     the workers" situation, and it is worth stating here rather than leaving it as a comment
     in a compose file nobody reads.
     """
-    import uvicorn
-
     settings = load_settings()
     uvicorn.run(
         create_app(settings),
@@ -439,6 +499,12 @@ def main() -> None:
         port=settings.port,
         log_level="info",
         workers=1,
+        # A browser tab on /queue holds a WebSocket for as long as it is open. uvicorn waits
+        # for connections before it runs the lifespan's shutdown, so without a ceiling a
+        # forgotten tab is a `docker stop` that waits for a person. Fifteen seconds is far
+        # longer than a request on loopback and short enough to be a stop, not a hang; the
+        # downloads themselves are drained afterwards, inside the lifespan.
+        timeout_graceful_shutdown=15,
     )
 
 
