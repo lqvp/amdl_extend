@@ -854,6 +854,8 @@ async def _leaf_for(state: HubState, job: Job) -> Leaf | None:
     """
     leaf = state.leaves.get(job.id)
     if leaf is not None:
+        if job.duration_ms is None and leaf.duration_ms:
+            state.jobs.set_duration(job.id, leaf.duration_ms)
         return leaf
 
     web_api = state.ripper.web_api
@@ -876,6 +878,18 @@ async def _leaf_for(state: HubState, job: Job) -> Leaf | None:
         # exist. Neither is cached, so the next job of this parent tries again.
         return None
 
+    # The walk already carries every track's duration; write it for all of this parent's
+    # rows, not just the one being claimed. The visible queue is processed in id order, so
+    # this is what lets the window's estimates appear as its artists are reached instead of
+    # on some separate backfill schedule.
+    state.jobs.set_durations(
+        job.parent_url,
+        {
+            candidate.adam_id: candidate.duration_ms
+            for candidate in leaves
+            if candidate.adam_id and candidate.duration_ms
+        },
+    )
     for candidate in leaves:
         if candidate.adam_id == job.adam_id and candidate.codec == job.codec:
             state.leaves.put(job.id, candidate)

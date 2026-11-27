@@ -79,9 +79,10 @@ where each is the authority -- the columns are the ones `JOB_TABLE_SQL` creates,
 verbatim, and the attribute and parameter names are the ones the scheduler (`hub/scheduler.py`) and
 the API layer (`api/jobs.py`) pass in. The mapping is the one function, `_job_from_row`.
 
-**No migrations yet, and that is a decision rather than an omission.** There is one table, it
-is created if absent, and a future column is an `ALTER TABLE` behind a `PRAGMA user_version`
-check. Nothing here reads `user_version` yet because nothing has needed to.
+**One migration, and it is a column, not a table.** `duration_ms` was added after the table
+had shipped; `JobStore._ensure_column` adds it to an existing database behind a `PRAGMA
+table_info` check, so a deployment upgrades in place on open. A future column should follow
+the same shape until there is a reason for `user_version`.
 """
 
 from __future__ import annotations
@@ -103,6 +104,40 @@ ACTIVE_STATUSES: frozenset[str] = frozenset({"queued", "waiting", "running"})
 #: oldest-first. 500 rows is a page that renders and streams in well under a second; a 36k
 #: queue used to be sent whole, which is minutes of HTML and a frozen tab.
 QUEUE_WINDOW_ACTIVE = 500
+
+#: Bytes/second used only for the "~x / ~y (est.)" line. The 44.1/16 ALAC files measured on
+#: this library sit around 120 KB/s (about 1 Mbps); AAC at 256 kbps is 32 KB/s. A 24-bit ALAC
+#: runs higher, so the estimate can be low -- which is why the UI writes `~` and `est.`.
+#: Nothing decides anything from this value.
+_ESTIMATED_BYTES_PER_SECOND = {
+    "alac": 120_000,
+    "aac": 32_000,
+    "legacy": 32_000,
+    "atmos": 96_000,
+    "ac3": 96_000,
+    "ec3": 96_000,
+}
+
+
+def estimate_bytes(duration_ms: int | None, codec: str | None) -> int | None:
+    """Rough size for a track, or `None` when the duration is unknown.
+
+    The codec string the job holds may be the short request (`alac`, `aac-legacy`) or a full
+    rendition (`audio-alac-stereo-44100-24`), so the match is a substring rather than an
+    equality; the most specific key wins by checking `alac` before the AAC family.
+    """
+    if not duration_ms or duration_ms <= 0:
+        return None
+    key = (codec or "").lower()
+    if "alac" in key:
+        rate = _ESTIMATED_BYTES_PER_SECOND["alac"]
+    elif "aac" in key or "legacy" in key:
+        rate = _ESTIMATED_BYTES_PER_SECOND["aac"]
+    elif "atmos" in key or "ac3" in key or "ec3" in key:
+        rate = _ESTIMATED_BYTES_PER_SECOND["atmos"]
+    else:
+        rate = _ESTIMATED_BYTES_PER_SECOND["alac"]
+    return int(duration_ms / 1000 * rate)
 TERMINAL_STATUSES: frozenset[str] = frozenset({"done", "failed", "skipped", "cancelled"})
 JOB_STATUSES: frozenset[str] = ACTIVE_STATUSES | TERMINAL_STATUSES
 
@@ -147,6 +182,7 @@ CREATE TABLE IF NOT EXISTS job (
   progress     REAL,
   bytes_done   INTEGER,
   bytes_total  INTEGER,
+  duration_ms  INTEGER,            -- catalogue duration, for the size estimate only
   error        TEXT,
   created_at   TEXT    NOT NULL,
   started_at   TEXT,
@@ -272,6 +308,9 @@ class Leaf:
     url: str
     storefront: str
     is_music_video: bool = False
+    #: The catalogue's `durationInMillis`. Not part of the dedup key; used only for the
+    #: approximate total-size display when the wrapper reports no total (an HLS track).
+    duration_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -309,6 +348,16 @@ class Job:
     created_at: str
     started_at: str | None
     finished_at: str | None
+    duration_ms: int | None = None
+
+    @property
+    def estimated_bytes(self) -> int | None:
+        """An approximate file size from the catalogue duration, or `None` without one.
+
+        Only the UI's size line uses it, and only because the wrapper never reports a total
+        for an HLS track. It is not a dedup input and not a download decision.
+        """
+        return estimate_bytes(self.duration_ms, self.codec)
 
 
 @dataclass(frozen=True)
@@ -440,6 +489,7 @@ def _job_from_row(row: sqlite3.Row) -> Job:
         progress=row["progress"],
         bytes_done=row["bytes_done"],
         bytes_total=row["bytes_total"],
+        duration_ms=row["duration_ms"],
         error=row["error"],
         created_at=row["created_at"],
         started_at=row["started_at"],
@@ -493,6 +543,9 @@ class JobStore:
             self._conn.execute(JOB_TABLE_SQL)
             self._conn.execute(DEDUPE_INDEX_SQL)
             self._conn.execute(STATUS_INDEX_SQL)
+            # A database created before `duration_ms` existed is upgraded in place; the
+            # CREATE TABLE above is a no-op for it.
+            self._ensure_column("duration_ms", "INTEGER")
         except sqlite3.Error as exc:
             raise JobStoreError(
                 f"could not open the job database at {path}: {exc}. The parent directory has "
@@ -500,6 +553,18 @@ class JobStore:
                 f"/data/hub.db, and a missing mount shows up here rather than as an empty "
                 f"queue."
             ) from exc
+
+    def _ensure_column(self, name: str, declaration: str) -> None:
+        """Add a column to an existing `job` table if it is absent.
+
+        `CREATE TABLE IF NOT EXISTS` cannot add a column to a table that already exists, and
+        this deployment has a 37k-row database from before `duration_ms`; dropping and
+        recreating it to gain one nullable column would delete the queue. The check is the
+        same `PRAGMA` the schema test uses.
+        """
+        columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(job)")}
+        if name not in columns:
+            self._conn.execute(f"ALTER TABLE job ADD COLUMN {name} {declaration}")
 
     def close(self) -> None:
         """Close the connection. Idempotent, and safe to leave to the garbage collector.
@@ -570,8 +635,9 @@ class JobStore:
                 ) from None
             try:
                 cursor = self._conn.execute(
-                    "INSERT INTO job (url, url_type, adam_id, title, codec, language, force,"
-                    " status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
+                    "INSERT INTO job (url, url_type, adam_id, title, codec, language,"
+                    " duration_ms, force, status, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
                     (
                         parent_url,
                         parent_type,
@@ -579,6 +645,7 @@ class JobStore:
                         leaf.title,
                         leaf.codec,
                         leaf.language,
+                        leaf.duration_ms,
                         int(force),
                         stamp,
                     ),
@@ -1226,6 +1293,40 @@ class JobStore:
             "has_more": has_more,
             "before_id": min((row["id"] for row in page), default=None),
         }
+
+    def set_duration(self, job_id: int, duration_ms: int | None) -> None:
+        """Fill one row's catalogue duration if it is not known yet."""
+        if not duration_ms:
+            return
+        self._conn.execute(
+            "UPDATE job SET duration_ms = ? WHERE id = ? AND duration_ms IS NULL",
+            (duration_ms, job_id),
+        )
+
+    def set_durations(self, parent_url: str, durations: dict[str, int]) -> int:
+        """Backfill `duration_ms` for every row of one parent the catalogue described.
+
+        A deployment that predates the column has 37k rows with no duration, and
+        re-expanding every parent at once would be hundreds of catalogue walks. The
+        scheduler already re-expands a parent when the first of its jobs runs
+        (`_leaf_for`), and that walk carries every track's `durationInMillis`; this writes
+        them all, so the queue's visible window fills in as its artists are reached rather
+        than waiting for a separate backfill pass. Only NULL rows are touched: a later
+        expansion must not overwrite a value already stored.
+        """
+        if not durations:
+            return 0
+        updated = 0
+        for adam_id, duration_ms in durations.items():
+            if not adam_id or not duration_ms:
+                continue
+            cursor = self._conn.execute(
+                "UPDATE job SET duration_ms = ? "
+                "WHERE url = ? AND adam_id = ? AND duration_ms IS NULL",
+                (duration_ms, parent_url, adam_id),
+            )
+            updated += cursor.rowcount
+        return updated
 
     def export_rows(self, kind: str) -> list[sqlite3.Row]:
         """The whole table for an export: `queue` = active rows id ASC, `history` = terminal id DESC.

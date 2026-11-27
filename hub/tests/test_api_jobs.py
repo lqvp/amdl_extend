@@ -1033,7 +1033,9 @@ async def test_the_job_contract_is_exactly_the_stores_columns(running, authed, s
 
     await authed.post("/api/jobs", json={"urls": [ALBUM_URL], "codec": "alac"})
     job = (await authed.get("/api/jobs/1")).json()
-    assert set(job) == {field.name for field in fields(Job)}
+    # `estimated_bytes` is the one derived key on top of the columns: duration x the codec's
+    # nominal rate, for the UI's ~x / ~y (est.) line. It is not a column and never persisted.
+    assert set(job) == {field.name for field in fields(Job)} | {"estimated_bytes"}
 
     # The one conversion worth naming: `force` is an INTEGER in the row and a bool here, and
     # a `1` in the JSON would make a browser's `if (job.force)` work by accident.
@@ -4238,7 +4240,7 @@ async def test_export_queue_csv_starts_with_bom_and_header(running, authed, monk
     assert header.split(",") == [
         "id", "url", "url_type", "adam_id", "title", "codec", "language", "force",
         "status", "skip_reason", "parent_id", "progress", "bytes_done", "bytes_total",
-        "error", "created_at", "started_at", "finished_at",
+        "duration_ms", "error", "created_at", "started_at", "finished_at",
     ]
     # All three enqueued leaves are active; the export names them in id order.
     body_lines = response.text.lstrip("\ufeff").strip().splitlines()[1:]
@@ -4343,7 +4345,7 @@ async def test_export_csv_empty_table_is_header_only(running, authed):
     assert text.strip().splitlines()[0].split(",") == [
         "id", "url", "url_type", "adam_id", "title", "codec", "language", "force",
         "status", "skip_reason", "parent_id", "progress", "bytes_done", "bytes_total",
-        "error", "created_at", "started_at", "finished_at",
+        "duration_ms", "error", "created_at", "started_at", "finished_at",
     ]
 
 
@@ -5816,3 +5818,19 @@ async def test_the_stats_endpoint_is_one_round_trip_for_the_dashboard(
     assert body["lanes"] == {"running": 0, "total": 1}
     assert body["disk"]["free"] > 0
     assert body["library"]["scanning"] in (True, False)
+
+
+def test_job_to_dict_carries_the_duration_and_its_estimate():
+    from hub.api.jobs import job_to_dict
+    from hub.jobs import Job
+
+    job = Job(
+        id=1, parent_id=None, parent_url="u", parent_type="album", adam_id="1", title="t",
+        codec="alac", language="ja", force=False, status="running", skip_reason=None,
+        progress=None, bytes_done=1_000_000, bytes_total=None, error=None,
+        created_at="2026-01-01T00:00:00+00:00", started_at=None, finished_at=None,
+        duration_ms=240_000,
+    )
+    payload = job_to_dict(job)
+    assert payload["duration_ms"] == 240_000
+    assert payload["estimated_bytes"] == 28_800_000

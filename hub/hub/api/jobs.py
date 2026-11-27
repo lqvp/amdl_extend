@@ -100,6 +100,7 @@ JOB_COLUMNS = (  # noqa: RUF022 - deliberately schema order, not alphabetical
     "progress",
     "bytes_done",
     "bytes_total",
+    "duration_ms",
     "error",
     "created_at",
     "started_at",
@@ -121,7 +122,8 @@ def job_to_dict(job: Job) -> dict:
     """A `Job` as JSON: `asdict`, and nothing added.
 
     `asdict` rather than a hand-written mapping, so a column added to the `job` table
-    appears here without anyone remembering. `force` is an `int` in the row and a `bool` in
+    appears here without anyone remembering. `estimated_bytes` is the one addition: it is
+    derived (duration x the codec's nominal rate) and not a column. `force` is an `int` in the row and a `bool` in
     the dataclass, and the dataclass already converted it -- sending `1`/`0` would make the
     browser's `if (job.force)` work by accident and its rendering show the wrong thing.
 
@@ -139,7 +141,11 @@ def job_to_dict(job: Job) -> dict:
     leaf registry. `test_the_job_contract_does_not_fabricate_is_music_video` holds the
     absence.
     """
-    return asdict(job)
+    payload = asdict(job)
+    # A derived value, not a column: the UI's "~x / ~y (est.)" line. Kept out of `asdict` so
+    # the row contract stays one-to-one with the table.
+    payload["estimated_bytes"] = job.estimated_bytes
+    return payload
 
 
 # --------------------------------------------------------------------------- #

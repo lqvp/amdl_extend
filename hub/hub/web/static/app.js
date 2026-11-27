@@ -405,10 +405,23 @@
         td.appendChild(el("span", "muted small", " " + formatBytes(job.bytes_done)));
       }
     } else if (job.status === "running") {
-      td.appendChild(indeterminateBar());
-      var label = formatBytes(job.bytes_done || 0);
-      if (job.bytes_total) label += " / " + formatBytes(job.bytes_total);
-      td.appendChild(el("span", "muted small", " " + label));
+      var estimate = job.estimated_bytes;
+      if (estimate) {
+        // The wrapper has no total for HLS, so the denominator is the catalogue duration
+        // times the codec's nominal rate. It is labelled `~`/`est.` rather than presented as
+        // a measurement, and the bar stops at 99% until the job is done -- an estimate that
+        // happens to be low must not claim completion.
+        var estimateRatio = Math.min(0.99, (job.bytes_done || 0) / estimate);
+        td.appendChild(el("span", "pct", "~" + Math.round(100 * estimateRatio) + "%"));
+        td.appendChild(progressBar(estimateRatio));
+        td.appendChild(
+          el("span", "muted small",
+             " ~" + formatBytes(job.bytes_done || 0) + " / ~" + formatBytes(estimate) + " (est.)")
+        );
+      } else {
+        td.appendChild(indeterminateBar());
+        td.appendChild(el("span", "muted small", " " + formatBytes(job.bytes_done || 0)));
+      }
     } else {
       td.appendChild(el("span", "muted", "—"));
     }

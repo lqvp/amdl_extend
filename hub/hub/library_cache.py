@@ -118,13 +118,32 @@ class LibraryScanCache:
         loop = asyncio.get_running_loop()
         future: asyncio.Future = loop.create_future()
 
+        def settle(result, exc) -> None:
+            # The future can already be cancelled (the cache was closed while the walk ran)
+            # and the loop can be gone with the process; either way there is no consumer.
+            try:
+                if future.done():
+                    return
+                if exc is not None:
+                    future.set_exception(exc)
+                else:
+                    future.set_result(result)
+            except (RuntimeError, asyncio.InvalidStateError):
+                pass
+
         def work() -> None:
             try:
                 result = self._scan_roots(roots)
             except BaseException as exc:  # noqa: BLE001 - forwarded to the awaiting loop
-                loop.call_soon_threadsafe(future.set_exception, exc)
+                try:
+                    loop.call_soon_threadsafe(settle, None, exc)
+                except RuntimeError:
+                    pass  # the loop closed with the cache; the result has no consumer
             else:
-                loop.call_soon_threadsafe(future.set_result, result)
+                try:
+                    loop.call_soon_threadsafe(settle, result, None)
+                except RuntimeError:
+                    pass
 
         threading.Thread(target=work, name="library-scan", daemon=True).start()
         return await future

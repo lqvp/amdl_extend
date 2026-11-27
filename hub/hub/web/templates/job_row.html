@@ -53,10 +53,21 @@
       {% elif job.bytes_done %}
         <span class="muted small">{{ job.bytes_done | format_bytes }}</span>
       {% endif %}
+    {% elif job.status == 'running' and job.estimated_bytes %}
+      {#-
+        The denominator is an estimate (duration x the codec's nominal rate), because the
+        wrapper reports no total for HLS. `~` and `est.` are load-bearing: the bar stops at
+        99% until the job finishes, so a low estimate cannot claim completion.
+      -#}
+      {% set estimate_ratio = [ (job.bytes_done or 0) / job.estimated_bytes, 0.99 ] | min %}
+      <span class="pct">~{{ (100 * estimate_ratio + 0.5) | int }}%</span>
+      <span class="pbar"><span class="pbar-fill"
+        style="width: {{ (100 * estimate_ratio) | round(1) }}%"></span></span>
+      <span class="muted small">~{{ (job.bytes_done or 0) | format_bytes }} / ~{{ job.estimated_bytes | format_bytes }} (est.)</span>
     {% elif job.status == 'running' %}
       <span class="pbar indeterminate"
-            title="Working, but the total size is not known -- so no percentage. This is
-                   also what a music video looks like: that path reports no byte count."><span
+            title="Working, but there is no duration to estimate a size from (or this is a
+                   music video, whose path reports no byte count)."><span
         class="pbar-fill"></span></span>
       <span class="muted small">{{ (job.bytes_done or 0) | format_bytes }}</span>
     {% else %}

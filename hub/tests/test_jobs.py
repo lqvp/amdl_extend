@@ -142,6 +142,7 @@ def test_the_leaf_fields_are_the_ones_the_seam_and_the_resolver_import():
         "url",
         "storefront",
         "is_music_video",
+        "duration_ms",
     )
 
 
@@ -2050,5 +2051,84 @@ def test_stats_reports_rates_windows_and_a_zero_filled_series(tmp_path):
         assert last["done"] == 3
         # Zero-filled: a minute with nothing finished is a gap, not a missing bucket.
         assert stats["per_minute"][0]["done"] == 0
+    finally:
+        store.close()
+
+
+def test_estimate_bytes_uses_the_catalogue_duration_and_codec():
+    """The UI's `~x / ~y (est.)` line: a nominal rate, never a download decision."""
+    from hub.jobs import estimate_bytes
+
+    assert estimate_bytes(240_000, "alac") == 28_800_000
+    assert estimate_bytes(240_000, "audio-alac-stereo-44100-24") == 28_800_000
+    assert estimate_bytes(240_000, "aac-legacy") == 7_680_000
+    assert estimate_bytes(None, "alac") is None
+    assert estimate_bytes(0, "alac") is None
+
+
+def test_a_batch_keeps_the_duration_and_reads_it_back(tmp_path):
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    try:
+        store.create_batch(
+            "https://music.apple.com/jp/album/x/1",
+            "album",
+            [
+                Leaf(
+                    adam_id="1", title="t", album_name="A", artist_name="X", codec="alac",
+                    language="ja", url="https://music.apple.com/jp/album/x/1",
+                    storefront="jp", duration_ms=201_000,
+                )
+            ],
+            force=False,
+        )
+        job = store.get(1)
+        assert job.duration_ms == 201_000
+        assert job.estimated_bytes == 24_120_000
+    finally:
+        store.close()
+
+
+def test_an_existing_database_gains_the_duration_column(tmp_path):
+    """The live database predates `duration_ms`; opening it must upgrade in place."""
+    db = tmp_path / "old.sqlite3"
+    store = JobStore(db)
+    store.close()
+    raw = sqlite3.connect(db)
+    try:
+        raw.execute("ALTER TABLE job DROP COLUMN duration_ms")
+        raw.commit()
+    finally:
+        raw.close()
+
+    reopened = JobStore(db)
+    try:
+        columns = {row["name"] for row in reopened._conn.execute("PRAGMA table_info(job)")}
+        assert "duration_ms" in columns
+    finally:
+        reopened.close()
+
+
+def test_set_durations_fills_only_missing_rows_of_one_parent(tmp_path):
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    try:
+        leaves = [
+            Leaf(
+                adam_id=str(i), title=f"t{i}", album_name="A", artist_name="X", codec="alac",
+                language="ja", url="https://music.apple.com/jp/album/x/1", storefront="jp",
+            )
+            for i in (1, 2)
+        ]
+        store.create_batch("https://music.apple.com/jp/album/x/1", "album", leaves, force=False)
+
+        updated = store.set_durations(
+            "https://music.apple.com/jp/album/x/1", {"1": 180_000, "2": 240_000}
+        )
+
+        assert updated == 2
+        assert store.get(1).duration_ms == 180_000
+        assert store.get(2).duration_ms == 240_000
+        # A later walk with a different value must not overwrite the stored one.
+        assert store.set_durations("https://music.apple.com/jp/album/x/1", {"1": 1}) == 0
+        assert store.get(1).duration_ms == 180_000
     finally:
         store.close()

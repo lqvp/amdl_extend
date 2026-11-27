@@ -217,6 +217,18 @@ class WebAPI(Protocol):
 # --------------------------------------------------------------------------- #
 # Reading upstream's models without importing them
 # --------------------------------------------------------------------------- #
+def _duration_ms(value: Any) -> int | None:
+    """The catalogue's `durationInMillis`, or `None` when absent/unusable.
+
+    Only a size estimate reads it; a malformed value is not a reason to refuse the track.
+    """
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
 def _text(value: Any) -> str:
     """An upstream attribute as a `str`, with `None` and `""` both becoming `""`.
 
@@ -480,6 +492,7 @@ async def _song_leaves(
                 getattr(parsed, "storefront", None), what="song", url=parsed.url
             ),
             is_music_video=False,
+            duration_ms=_duration_ms(getattr(attributes, "durationInMillis", None)),
         )
     ]
 
@@ -535,6 +548,7 @@ def _track_leaf(
         url=_text(getattr(attributes, "url", None)) or container_url,
         storefront=storefront,
         is_music_video=getattr(track, "type", None) == "music-videos",
+        duration_ms=_duration_ms(getattr(attributes, "durationInMillis", None)),
     )
 
 

@@ -1627,4 +1627,7 @@ def test_the_queue_page_has_an_overall_progress_dashboard():
     assert ".pbar.indeterminate .pbar-fill" in (WEB / "static/app.css").read_text(encoding="utf-8")
     row = (TEMPLATES_DIR / "job_row.html").read_text(encoding="utf-8")
     assert 'class="pbar indeterminate"' in row
+    assert "estimated_bytes" in row
+    assert '(est.)' in row
+    assert "job.estimated_bytes" in script
     assert "format_bytes" in row
