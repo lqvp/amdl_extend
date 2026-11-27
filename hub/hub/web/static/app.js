@@ -374,22 +374,41 @@
    * JSON on every stream frame: Jinja's own `round(0)` is round-half-to-even, so 0.625
    * would have rendered 62 on first paint and 63 one frame later, a percentage that moves
    * with no progress behind it. */
+  function progressBar(fraction) {
+    var bar = el("span", "pbar");
+    var fill = el("span", "pbar-fill");
+    fill.style.width = Math.max(0, Math.min(1, fraction)) * 100 + "%";
+    bar.appendChild(fill);
+    return bar;
+  }
+
+  function indeterminateBar() {
+    // The vendor has no total for an HLS track (Task.total_bytes stays 0), so the fraction is
+    // genuinely unknown. A bar that visibly moves says "working" without inventing a
+    // percentage; the bytes beside it are the measured part of the transfer.
+    var bar = el("span", "pbar indeterminate");
+    bar.appendChild(el("span", "pbar-fill"));
+    return bar;
+  }
+
   function progressCell(job) {
     var td = el("td", "progress");
-    if (job.progress !== null && job.progress !== undefined) {
-      td.appendChild(el("span", "pct", Math.round(100 * job.progress) + "%"));
-      var done = el("progress");
-      done.max = 1;
-      done.value = job.progress;
-      td.appendChild(done);
-    } else if (job.status === "running") {
-      // No fraction means no total yet (or a music video, which has no bytes at all). An
-      // indeterminate bar plus whatever bytes have arrived is the honest picture; a 0% bar
-      // would claim the transfer had not started.
-      td.appendChild(el("progress"));
-      if (job.bytes_done) {
+    var fraction = job.progress;
+    if (fraction !== null && fraction !== undefined) {
+      td.appendChild(el("span", "pct", Math.round(100 * fraction) + "%"));
+      td.appendChild(progressBar(fraction));
+      if (job.bytes_total) {
+        td.appendChild(
+          el("span", "muted small", " " + formatBytes(job.bytes_done) + " / " + formatBytes(job.bytes_total))
+        );
+      } else if (job.bytes_done) {
         td.appendChild(el("span", "muted small", " " + formatBytes(job.bytes_done)));
       }
+    } else if (job.status === "running") {
+      td.appendChild(indeterminateBar());
+      var label = formatBytes(job.bytes_done || 0);
+      if (job.bytes_total) label += " / " + formatBytes(job.bytes_total);
+      td.appendChild(el("span", "muted small", " " + label));
     } else {
       td.appendChild(el("span", "muted", "—"));
     }

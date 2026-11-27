@@ -922,6 +922,38 @@ button.group-toggle:hover { color: var(--text); border-color: var(--line); filte
  * specificity, so a base rule that comes *after* it wins on a phone as well: it sat in the
  * middle of the file, `.queue-tools` and `.library-tools` were declared further down, and
  * their one-column phone layout never applied -- the status filter ran off the card's edge. */
+/* The per-row bar, drawn by the page rather than by <progress>. The indeterminate state has
+ * to be visibly moving (an HLS track has no total, so the fraction is genuinely unknown),
+ * and the native indeterminate rendering was a static pale bar in practice. Kept after the
+ * media query because it is a base rule; nothing in the phone layout overrides it. */
+.pbar {
+  display: inline-block;
+  width: 5.5rem;
+  height: 0.4rem;
+  margin-left: 0.3rem;
+  overflow: hidden;
+  vertical-align: middle;
+  background: var(--surface-2);
+  border-radius: var(--radius-pill);
+}
+.pbar-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent-ink);
+  border-radius: inherit;
+}
+.pbar.indeterminate .pbar-fill {
+  width: 35%;
+  animation: pbar-slide 1.4s ease-in-out infinite;
+}
+@keyframes pbar-slide {
+  from { transform: translateX(-120%); }
+  to { transform: translateX(320%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pbar.indeterminate .pbar-fill { animation: none; width: 100%; opacity: 0.35; }
+}
+
 @media (max-width: 44rem) {
   .bar { gap: var(--sp-3); padding: var(--sp-2) var(--sp-4); }
   .bar nav a { padding: 0.2rem 0.65rem; }

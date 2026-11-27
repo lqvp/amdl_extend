@@ -1620,3 +1620,11 @@ def test_the_queue_page_has_an_overall_progress_dashboard():
     assert "function refreshStats()" in script
     assert "function drawSpark(" in script
     assert "refreshStats();" in script
+    # The per-row bar is drawn by the page: the native <progress> indeterminate state was a
+    # static pale bar, so a moving bar and the x/y MB text are pinned here.
+    assert "function indeterminateBar()" in script
+    assert "formatBytes(job.bytes_done) + \" / \" + formatBytes(job.bytes_total)" in script
+    assert ".pbar.indeterminate .pbar-fill" in (WEB / "static/app.css").read_text(encoding="utf-8")
+    row = (TEMPLATES_DIR / "job_row.html").read_text(encoding="utf-8")
+    assert 'class="pbar indeterminate"' in row
+    assert "format_bytes" in row

@@ -64,6 +64,23 @@ LOGIN_PATH = "/login"
 PUBLIC_STATIC: frozenset[str] = frozenset({"/static/app.css", "/static/app.js"})
 
 
+def _format_bytes(value) -> str:
+    """`28.4 MB`, matching `formatBytes` in `app.js` (1024 divisors, one decimal under 10)."""
+    if value is None:
+        return "\u2014"
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "\u2014"
+    units = ("B", "KB", "MB", "GB", "TB")
+    index = 0
+    while number >= 1024 and index < len(units) - 1:
+        number /= 1024
+        index += 1
+    text = str(round(number)) if index == 0 or number >= 10 else f"{number:.1f}"
+    return f"{text} {units[index]}"
+
+
 def build_templates() -> Jinja2Templates:
     """A Jinja2 environment over the package's own template directory.
 
@@ -75,6 +92,10 @@ def build_templates() -> Jinja2Templates:
     is what would notice.
     """
     environment = Jinja2Templates(directory=str(TEMPLATES_DIR))
+    # The per-row bytes text in `job_row.html` must read exactly like `formatBytes` in
+    # `app.js`: the row is rebuilt from JSON on every frame, so a 1024-vs-1000 divisor or a
+    # different rounding would make the number flicker between server paint and first frame.
+    environment.env.filters["format_bytes"] = _format_bytes
     environment.env.filters["group_name"] = group_name
     return environment
 

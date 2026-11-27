@@ -37,26 +37,28 @@
       `MVRipper.rip` rather than `Ripper.download_manager` and so never registers a `Task` to
       read a count from -- see `RipperHost._read_progress`. A row cannot tell those apart,
       because neither is stored on the job, so the title names both rather than guessing.
+
+      The bar is drawn by the page (`.pbar`) rather than by `<progress>`: the native
+      indeterminate state was a static pale bar, and the point of the middle answer is that
+      it is visibly *working*. `format_bytes` here and `formatBytes` in `app.js` use the same
+      1024 divisors and rounding, because `upsertRow` rebuilds this cell from JSON on every
+      stream frame -- a different rule would make the number flicker between paints.
     -#}
     {% if job.progress is not none %}
-      {#-
-        The bar is a position; the number is the value. `<progress>` already exposes the
-        ratio to a reader, but a sighted operator gets no number out of a bar, and "62%"
-        and "63%" are indistinguishable as widths.
-
-        The tie-break is deliberate and it is not `round(0)`: Jinja's `round` is Python's,
-        which is round-half-to-even, so 0.625 renders as 62 while `Math.round` in
-        `progressCell` gives 63 -- and `upsertRow` rebuilds this cell from JSON on every
-        stream frame, so the row would change value while nothing happened. `x + 0.5` then
-        truncate is round-half-up for the non-negative ratios a `progress` holds, which is
-        the rule the script already uses. Both sides, one rule.
-      -#}
       <span class="pct">{{ (100 * job.progress + 0.5) | int }}%</span>
-      <progress max="1" value="{{ job.progress }}"
-                title="{{ (100 * job.progress) | round(1) }}%"></progress>
+      <span class="pbar"><span class="pbar-fill"
+        style="width: {{ (100 * job.progress) | round(1) }}%"></span></span>
+      {% if job.bytes_total %}
+        <span class="muted small">{{ job.bytes_done | format_bytes }} / {{ job.bytes_total | format_bytes }}</span>
+      {% elif job.bytes_done %}
+        <span class="muted small">{{ job.bytes_done | format_bytes }}</span>
+      {% endif %}
     {% elif job.status == 'running' %}
-      <progress title="Working, but the total size is not known -- so no percentage. This is
-                   also what a music video looks like: that path reports no byte count."></progress>
+      <span class="pbar indeterminate"
+            title="Working, but the total size is not known -- so no percentage. This is
+                   also what a music video looks like: that path reports no byte count."><span
+        class="pbar-fill"></span></span>
+      <span class="muted small">{{ (job.bytes_done or 0) | format_bytes }}</span>
     {% else %}
       <span class="muted">&mdash;</span>
     {% endif %}
