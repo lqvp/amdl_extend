@@ -258,6 +258,14 @@ def test_real_url_does_not_follow_redirects_off_apple_hosts():
         assert host.web_api.requests[0][2]["follow_redirects"] is False
 
 
+def test_real_url_malformed_brackets_are_input_errors():
+    host = FakeHost()
+    with client_for(host) as client:
+        response = client.post("/v1/catalog/real-url", json={"url": "https://[music.apple.com/x"})
+        assert response.status_code == 422
+        assert host.web_api.requests == []
+
+
 def test_adapter_token_protects_every_endpoint():
     host = FakeHost()
     with TestClient(create_app(host=host, auth_token="secret")) as client:

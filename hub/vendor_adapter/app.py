@@ -213,8 +213,11 @@ def needed(payload: dict[str, Any], name: str) -> Any:
 
 
 def is_apple_https_url(url: str) -> bool:
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").lower()
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return False
     return parsed.scheme == "https" and any(
         host == suffix or host.endswith(f".{suffix}") for suffix in APPLE_HOST_SUFFIXES
     )
