@@ -114,12 +114,13 @@ function jobRow(job) {
   const active = activeStatuses.has(job.status);
   const terminal = !active;
   const hasProgress = typeof job.progress === 'number' && Number.isFinite(job.progress);
+  const showProgressBar = hasProgress || job.status === 'running';
   return `<tr id="job-${job.id}" class="${esc(job.status)}">
     <td>${job.id}</td>
     <td><b>${esc(job.title || job.adam_id || job.url)}</b><div class="muted small">${esc(job.url)}</div></td>
     <td>${esc(job.status)}${job.skip_reason ? `<div class="warn small">${esc(job.skip_reason)}</div>` : ''}${job.error ? `<div class="bad small">${esc(job.error)}</div>` : ''}</td>
     <td>${esc(job.codec)}</td>
-    <td><progress max="1" ${hasProgress ? `value="${job.progress}"` : ''}></progress><div class="muted small">${progressText(job)}</div></td>
+    <td>${showProgressBar ? `<progress max="1" ${hasProgress ? `value="${job.progress}"` : ''}></progress>` : '<span class="muted">—</span>'}<div class="muted small">${progressText(job)}</div></td>
     <td class="actions">
       ${terminal ? `<button data-retry="${job.id}">Retry</button>` : ''}
       ${job.status === 'queued' || job.status === 'waiting' ? `<button data-cancel="${job.id}">Cancel</button><button data-cancel-batch="${esc(job.url)}">Cancel batch</button>` : ''}
