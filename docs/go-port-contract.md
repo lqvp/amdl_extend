@@ -480,10 +480,10 @@ frontend自体はVite/Vue等へ丸ごと置き換えてよいが、操作面は�
 
 ### Phase 3 pure domain
 
-- [ ] normalize golden tests
-- [ ] scan_roots golden tests
-- [ ] dedup golden tests
-- [ ] config loader validation
+- [x] normalize golden tests
+- [x] scan_roots golden tests
+- [x] dedup golden tests
+- [x] config loader validation
 - [ ] event broker/backlog semantics
 
 ### Phase 4 JobStore

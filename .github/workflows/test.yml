@@ -1,4 +1,4 @@
-# pytest for `hub/`.
+# pytest for `hub/`, plus the Go migration's test/vet/build gate.
 #
 # Deliberately its own workflow rather than a job inside build.yml, because the two answer
 # different questions at very different costs: this one asks "is the code correct?" and
@@ -134,3 +134,23 @@ jobs:
       - name: pytest
         working-directory: hub
         run: uv run --locked pytest -q
+
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c  # v6.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go test
+        run: go test ./...
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go build
+        run: CGO_ENABLED=0 go build -o /tmp/amd-hub ./cmd/amd-hub
