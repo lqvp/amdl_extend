@@ -134,7 +134,8 @@ endpoint一覧:
 - `job` — 更新後job rowを載せる。
 - `deleted` — `{ids[]}`。
 - `queue-control` — `{paused:boolean}`。
-- `log` — RecentLog entry。
+- `pool` — `{ripping,limit}`。pool occupancyが変わった時だけ送る。
+- `log` — `{line,seq}`。`seq`はRecentLog内の連番で、reconnect時の重複排除に使う。
 
 ---
 
@@ -264,6 +265,8 @@ Goへ移植する前にPython fixtureからgolden testを作る。少なくと�
 - loose scope: normalized album+title一致でcandidate。
 - strict scope: 加えてnormalized artist一致必須。artist unknownはmatchしない。
 - skip decisionはenqueue時ではなくexecution時。queued中にfileが消える可能性があるため。
+- execution時の`track_title`は`Leaf.title`ではなく、upstream filename templateをrenderした出力file basename。`normalize`非冪等なのでここを取り違えると重複判定が変わる。
+- music videoはhub側filesystem dedupの対象外。album scopeが無いためで、upstreamの既存final path short-circuitに委ねる。
 - `skip_reason`にはevidenceとなるresolved pathをroot付きで残す。bare relpathだけにしない。
 - force時はfilesystem dedupをバイパスしても、active dedupe indexはバイパスしない。
 
@@ -327,19 +330,22 @@ security/semantics already fixed:
 
 Go版が再現すべき状態遷移:
 
-1. queue pauseまたはapp stoppingなら新規claimしない。
-2. `rip_concurrency`を超えない。
+1. queue pauseまたはapp stoppingなら新規claimしない。already claimedなjobは中断せず完了させる。
+2. `rip_concurrency`を超えない。default 4。
 3. 最古`queued`をatomic claimする。
 4. 実行直前にlibrary scan/dedupする。hitなら`skipped`。
-5. wrapperがserve不能ならjobをfailさせず`waiting`にparkする。
-6. park原因はuser-readable messageとして保持する。
-7. wrapper復帰/login成功で`waiting`を`queued`へ戻す。
-8. legacy-onlyと判定できたら一度だけ`aac-legacy`へcodec fallbackする。
-9. progressは`adam_id`でjobへrouteする。single-worker fallbackだけは`current_job`相当を使ってよい。
-10. progress writeはcoalesceする。terminal writeは必ず行う。
-11. shutdown時はin-flight完了を待つdrainを行い、timeoutを超えたらinterruptとしてrecover対象にする。
-12. queue drain時のnotification webhookは任意。URLが空なら送らない。
-13. adapter unavailableとwrapper unavailableを区別する。adapter unavailableをwrapper parkと混同しない。
+5. 同一`adam_id`が別codec含めてin-flightなら、そのjobはrunせず`queued`へ戻す。upstream task tableが`adam_id`単位なので2 codec同時実行すると後発が誤って`done`に見える。
+6. wrapperがserve不能ならjobをfailさせず`waiting`にparkする。in-flight中にwrapperが落ちた場合も同じ。
+7. park reasonは`no-account|unavailable|unreachable|fatal`。wrapperのobservable stateで決め、error文字列には依存しない。`fatal`はApple側conditionが必要。
+8. wrapper復帰/login成功で`waiting`を`queued`へ戻す。復帰判定は2秒stableであること。
+9. legacy-onlyと判定できたら一度だけ`aac-legacy`へcodec fallbackする。`stream_kind == "legacy"`の観測が必須で、marker textだけでは決めない。
+10. progressは`adam_id`でjobへrouteする。track名を欠いたreadingだけsingle-worker fallbackとして`current_job`相当を使ってよい。
+11. progress writeはcoalesceする。terminal writeは必ず行う。現行thresholdは0.5秒または1%未満の変化をsuppress。
+12. queueが空ならwrapper readinessをprobeしない。queued/waitingがある時だけ必要なprobeを行う。
+13. shutdown時はin-flight完了を待つdrainを行う。現行上限300秒。timeout/cancelされたjobは`cancelled`または再起動後recover対象として二重実行しない。
+14. queue drain時のnotification webhookは任意。URLが空なら送らない。payloadは`{"event":"queue-idle","queue":counts}`で、timeout 5秒・1 retryまで。失敗はjob failureにしない。
+15. adapter unavailableとwrapper unavailableを区別する。adapter unavailableをwrapper parkと混同しない。
+16. restart後にleaf metadataが無いjobはparent URLを再expandする。`(parent_url, codec, language)`をkeyに expansionをcacheし、同一parentのconcurrent walkは1回にjoinする。失敗はcacheしない。
 
 ---
 
