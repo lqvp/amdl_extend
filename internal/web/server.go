@@ -86,6 +86,12 @@ func (server *Server) loginCredentials(writer http.ResponseWriter, request *http
 		}
 		return ""
 	}
+	if strings.HasPrefix(contentType, "multipart/form-data") {
+		if err := request.ParseMultipartForm(4096); err != nil {
+			return ""
+		}
+		return request.Form.Get("password")
+	}
 	if err := request.ParseForm(); err != nil {
 		return ""
 	}

@@ -1,7 +1,9 @@
 package web
 
 import (
+	"bytes"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -95,6 +97,26 @@ func TestOversizeLoginBodyIsRejected(t *testing.T) {
 	server.ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusUnauthorized {
 		t.Fatalf("status=%d", recorder.Code)
+	}
+}
+
+func TestMultipartLoginIsAccepted(t *testing.T) {
+	server := newTestServer(t)
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	if err := writer.WriteField("password", "correct horse"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest("POST", "/api/auth/login", &body)
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	request.RemoteAddr = "10.0.0.4:1234"
+	server.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
 }
 
