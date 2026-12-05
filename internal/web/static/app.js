@@ -186,7 +186,7 @@ function renderQueue() {
       <div class="row"><h2 class="grow">Terminal history</h2><button id="load-history">${state.historyLoaded ? 'Reload history' : 'Load history'}</button>${state.historyHasMore ? '<button id="more-history">Load older</button>' : ''}</div>
       <table><thead><tr><th>ID</th><th>Track</th><th>Status</th><th>Codec</th><th>Progress</th><th></th></tr></thead><tbody id="history-body">${jobsTable(state.history.length ? state.history : terminal, state.historyLoaded ? 'No terminal history' : 'Recent terminal jobs appear here')}</tbody></table>
     </section>
-    <section class="panel" style="margin-top:1rem"><h2>Log</h2><div class="log">${state.log.map(esc).join('\n')}</div></section>`;
+    <section class="panel" style="margin-top:1rem"><h2>Log</h2><div class="log">${state.log.map(line => `<div>${esc(line)}</div>`).join('')}</div></section>`;
 
   restoreAddForm();
   document.getElementById('add-form').onsubmit = submitJobs;
@@ -224,7 +224,10 @@ function updateJobRow(job) {
 function appendLogLine(line) {
   const log = document.querySelector('#main .log');
   if (!log) return;
-  log.textContent += `${log.textContent ? '\n' : ''}${line}`;
+  const row = document.createElement('div');
+  row.textContent = line;
+  log.appendChild(row);
+  while (log.childElementCount > 200) log.firstElementChild.remove();
   log.scrollTop = log.scrollHeight;
 }
 
