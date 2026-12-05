@@ -9,9 +9,11 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/lqvp/amdl_extend/internal/adapter"
 	"github.com/lqvp/amdl_extend/internal/auth"
 	"github.com/lqvp/amdl_extend/internal/config"
 	"github.com/lqvp/amdl_extend/internal/jobs"
@@ -39,9 +41,53 @@ func main() {
 		os.Exit(1)
 	}
 
+	vendorAdapter, err := adapter.New(adapter.Options{
+		Command:     []string{settings.AdapterPython, "-m", "vendor_adapter.app"},
+		SocketPath:  settings.AdapterSocket,
+		StartupWait: 20 * time.Second,
+		StopWait:    10 * time.Second,
+		LogSink:     func(line string) { logger.Info("vendor adapter", "line", line) },
+	})
+	if err != nil {
+		logger.Error("vendor adapter configuration error", "error", err)
+		os.Exit(1)
+	}
+	if err := vendorAdapter.Start(context.Background()); err != nil {
+		logger.Error("vendor adapter did not start", "error", err)
+		os.Exit(1)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		if err := vendorAdapter.Stop(ctx); err != nil {
+			logger.Error("vendor adapter shutdown error", "error", err)
+		}
+	}()
+
+	adapterClient := vendorAdapter.Client()
+	var languageMu sync.Mutex
+	cachedLanguage := ""
+	defaultLanguage := func() string {
+		languageMu.Lock()
+		defer languageMu.Unlock()
+		if cachedLanguage != "" {
+			return cachedLanguage
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		health, err := adapterClient.Health(ctx)
+		cancel()
+		if err != nil {
+			return ""
+		}
+		if language, ok := health["region_language"].(string); ok {
+			cachedLanguage = language
+		}
+		return cachedLanguage
+	}
+
 	server := &http.Server{
 		Addr:              net.JoinHostPort(settings.Bind, strconv.Itoa(settings.Port)),
-		Handler:           web.New(settings, sessions, store),
+		Handler:           web.New(settings, sessions, store, web.Dependencies{Catalog: adapterClient, DefaultLanguage: defaultLanguage}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		IdleTimeout:       60 * time.Second,

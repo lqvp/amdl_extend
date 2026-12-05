@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -136,6 +137,77 @@ func TestJobExportCSVAndValidation(t *testing.T) {
 		server.ServeHTTP(recorder, authed(httptest.NewRequest("GET", target, nil), cookie))
 		if recorder.Code != http.StatusBadRequest {
 			t.Fatalf("%s=%d", target, recorder.Code)
+		}
+	}
+}
+
+type fakeCatalog struct{}
+
+func (fakeCatalog) Catalog(ctx context.Context, method string, payload any) (json.RawMessage, error) {
+	if method != "song-info" {
+		return nil, fmt.Errorf("unexpected method %s", method)
+	}
+	return json.Marshal(map[string]any{"data": []any{map[string]any{"id": payload.(map[string]any)["song_id"], "type": "songs", "attributes": map[string]any{"name": "Song", "albumName": "Album", "artistName": "Artist", "durationInMillis": 1000, "url": "https://music.apple.com/jp/song/song/123"}}}})
+}
+func (fakeCatalog) RealURL(ctx context.Context, raw string) (string, error) { return raw, nil }
+
+func newCreateServer(t *testing.T) (*Server, *jobs.Store, *http.Cookie) {
+	server, store, cookie := newJobServer(t)
+	server.deps.Catalog = fakeCatalog{}
+	server.deps.DefaultLanguage = func() string { return "ja" }
+	return server, store, cookie
+}
+
+func postJobs(t *testing.T, server *Server, cookie *http.Cookie, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest("POST", "/api/jobs", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	server.ServeHTTP(recorder, authed(request, cookie))
+	return recorder
+}
+
+func TestCreateJobsQueuesValidURLsAndKeepsFailuresIsolated(t *testing.T) {
+	server, _, cookie := newCreateServer(t)
+	response := postJobs(t, server, cookie, `{"urls":["https://music.apple.com/jp/song/song/123","not a url"],"codec":"alac"}`)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body["created"].([]any)) != 1 || len(body["problems"].([]any)) != 1 {
+		t.Fatalf("body=%#v", body)
+	}
+
+	response = postJobs(t, server, cookie, `{"urls":["not a url"],"codec":"alac"}`)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("all rejected status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestCreateJobsDeduplicatesAndValidatesInput(t *testing.T) {
+	server, _, cookie := newCreateServer(t)
+	valid := `{"urls":["https://music.apple.com/jp/song/song/123"],"codec":"alac"}`
+	if response := postJobs(t, server, cookie, valid); response.Code != http.StatusOK {
+		t.Fatalf("first=%d %s", response.Code, response.Body.String())
+	}
+	response := postJobs(t, server, cookie, valid)
+	if response.Code != http.StatusOK {
+		t.Fatalf("second=%d %s", response.Code, response.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body["deduplicated"].([]any)) != 1 || len(body["created"].([]any)) != 0 {
+		t.Fatalf("body=%#v", body)
+	}
+
+	for _, postBody := range []string{`{"urls":[],"codec":"alac"}`, `{"urls":["https://music.apple.com/jp/song/song/123"],"codec":"bad"}`} {
+		if response := postJobs(t, server, cookie, postBody); response.Code != http.StatusBadRequest {
+			t.Fatalf("%s => %d", postBody, response.Code)
 		}
 	}
 }

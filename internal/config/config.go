@@ -21,6 +21,8 @@ const (
 	MaxWrapperLanes       = 10
 	DefaultDBPath         = "/data/hub.db"
 	DefaultRipConcurrency = 4
+	DefaultAdapterSocket  = "/data/adapter.sock"
+	DefaultAdapterPython  = "/opt/venv/bin/python"
 	MinSessionSecretChars = 32
 	MinSecretDistinctChar = 8
 	MinPort               = 1
@@ -44,6 +46,8 @@ type Settings struct {
 	NotifyWebhookURL string
 	M3U8Concurrency  int
 	CodecFallback    bool
+	AdapterSocket    string
+	AdapterPython    string
 }
 
 func Load() (*Settings, error) {
@@ -119,6 +123,8 @@ func LoadFrom(env map[string]string) (*Settings, error) {
 		SessionSecret:    secret,
 		NotifyWebhookURL: text(env, "AMD_NOTIFY_WEBHOOK_URL", ""),
 		CodecFallback:    codecFallback,
+		AdapterSocket:    text(env, "AMD_ADAPTER_SOCKET", DefaultAdapterSocket),
+		AdapterPython:    text(env, "AMD_ADAPTER_PYTHON", DefaultAdapterPython),
 		M3U8Concurrency:  m3u8,
 	}, nil
 }

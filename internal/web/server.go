@@ -12,18 +12,31 @@ import (
 	"github.com/lqvp/amdl_extend/internal/auth"
 	"github.com/lqvp/amdl_extend/internal/config"
 	"github.com/lqvp/amdl_extend/internal/jobs"
+	"github.com/lqvp/amdl_extend/internal/resolver"
 )
+
+type Dependencies struct {
+	Catalog         resolver.Catalog
+	DefaultLanguage func() string
+	RememberLeaves  func(leaves []jobs.Leaf, createdIDs []int64) error
+	PublishBatch    func(url string, created, deduplicated []int64)
+}
 
 type Server struct {
 	settings *config.Settings
 	sessions *auth.Store
 	jobs     *jobs.Store
+	deps     Dependencies
 	queue    *queueState
 	mux      *http.ServeMux
 }
 
-func New(settings *config.Settings, sessions *auth.Store, store *jobs.Store) *Server {
-	server := &Server{settings: settings, sessions: sessions, jobs: store, queue: &queueState{}, mux: http.NewServeMux()}
+func New(settings *config.Settings, sessions *auth.Store, store *jobs.Store, deps ...Dependencies) *Server {
+	dependencies := Dependencies{}
+	if len(deps) > 0 {
+		dependencies = deps[0]
+	}
+	server := &Server{settings: settings, sessions: sessions, jobs: store, deps: dependencies, queue: &queueState{}, mux: http.NewServeMux()}
 	server.routes()
 	return server
 }
@@ -41,6 +54,7 @@ func (server *Server) routes() {
 		writeJSON(writer, http.StatusOK, map[string]any{"status": "ok"})
 	})
 	server.mux.HandleFunc("GET /api/jobs", server.requireAuth(http.HandlerFunc(server.listJobs)))
+	server.mux.HandleFunc("POST /api/jobs", server.requireAuth(http.HandlerFunc(server.createJobs)))
 	server.mux.HandleFunc("GET /api/jobs/counts", server.requireAuth(http.HandlerFunc(server.jobCounts)))
 	server.mux.HandleFunc("POST /api/jobs/pause", server.requireAuth(server.pauseJobs(true)))
 	server.mux.HandleFunc("POST /api/jobs/resume", server.requireAuth(server.pauseJobs(false)))
