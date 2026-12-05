@@ -18,7 +18,7 @@ func wrapperTestServer(t *testing.T) (*Server, *http.Cookie) {
 	specs := []wrappers.LaneSpec{{Index: 0, BaseDir: t.TempDir(), Port: 19001}, {Index: 1, BaseDir: t.TempDir(), Port: 19002}}
 	server.deps.WrapperPool = wrappers.NewPool(specs, filepath.Join(t.TempDir(), "missing-wrapper"), "127.0.0.1", nil, 19000, nil)
 	server.deps.WrapperState = NewWrapperRuntimeState()
-	server.deps.PoolStatus = func() (int, int) { return 0, 4 }
+	server.deps.PoolStatus = func() (int, int) { return 2, 4 }
 	return server, cookie
 }
 
@@ -50,7 +50,7 @@ func TestWrapperStatusAndLanesUseSharedVocabulary(t *testing.T) {
 	}
 
 	status, body = wrapperRequest(t, server, cookie, "GET", "/api/wrapper/lanes")
-	if status != http.StatusOK || len(body["lanes"].([]any)) != 2 {
+	if status != http.StatusOK || len(body["lanes"].([]any)) != 2 || body["ripping"].(float64) != 2 {
 		t.Fatalf("lanes status=%d body=%#v", status, body)
 	}
 	lane := body["lanes"].([]any)[1].(map[string]any)

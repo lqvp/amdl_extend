@@ -554,7 +554,7 @@ func (scheduler *Scheduler) execute(ctx context.Context, job jobs.Job) error {
 func (scheduler *Scheduler) applyProgress(jobID int64, event vendorclient.RipEvent) {
 	scheduler.mu.Lock()
 	last, exists := scheduler.progressSeen[jobID]
-	if exists && time.Since(last.at) < ProgressMinInterval && abs(event.Fraction-last.fraction) < ProgressMinFraction {
+	if exists && event.HasFraction() && time.Since(last.at) < ProgressMinInterval && abs(event.Fraction-last.fraction) < ProgressMinFraction {
 		scheduler.mu.Unlock()
 		return
 	}
@@ -563,7 +563,17 @@ func (scheduler *Scheduler) applyProgress(jobID int64, event vendorclient.RipEve
 		scheduler.progressSeen = map[int64]progressSeen{jobID: scheduler.progressSeen[jobID]}
 	}
 	scheduler.mu.Unlock()
-	fields := map[string]any{"progress": event.Fraction, "bytes_done": event.BytesDone, "bytes_total": event.BytesTotal}
+	fields := map[string]any{"bytes_done": event.BytesDone}
+	if event.HasFraction() {
+		fields["progress"] = event.Fraction
+	} else {
+		fields["progress"] = nil
+	}
+	if event.HasBytesTotal() {
+		fields["bytes_total"] = event.BytesTotal
+	} else {
+		fields["bytes_total"] = nil
+	}
 	if err := scheduler.store.Mark(jobID, "running", fields); err == nil {
 		scheduler.publishJob(jobID)
 	}
@@ -591,7 +601,7 @@ func (scheduler *Scheduler) handleFailure(ctx context.Context, job jobs.Job, cau
 	if scheduler.retryWithLegacyCodec(ctx, job, cause) {
 		return nil
 	}
-	return scheduler.mark(job.ID, "failed", map[string]any{"error": fmt.Sprintf("%T: %v", cause, cause)})
+	return scheduler.mark(job.ID, "failed", map[string]any{"error": fmt.Sprintf("%v", cause)})
 }
 
 func (scheduler *Scheduler) park(job jobs.Job, cause error, readiness wrappers.Readiness) error {

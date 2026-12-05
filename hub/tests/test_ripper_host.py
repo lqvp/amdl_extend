@@ -1718,7 +1718,10 @@ class _ProgressTask:
 
     def __init__(self, adam_id: str, bytes_done: int = 4096, bytes_total: int = 8192) -> None:
         self.adamId = adam_id
-        self.decrypted_bytes = bytes_done
+        self.decrypted_bytes = 0
+        self.downloaded_bytes = bytes_done
+        self.total_bytes = bytes_total
+        self.progress = bytes_done / bytes_total
         self.m3u8Info = type("M3u8", (), {"range_length": bytes_total})()
 
 
@@ -1766,7 +1769,7 @@ async def test_run_song_with_a_real_progress_callback_runs_the_sampler(started_h
 async def test_run_song_reports_progress_to_a_real_callback(started_host):
     """The callback receives `Progress` objects while the rip is in flight.
 
-    `_read_progress` reads upstream's `Task.decrypted_bytes`, so it needs a
+    `_read_progress` reads upstream's byte counters, so it needs a
     registered task. Upstream registers one only after a metadata round-trip,
     which is why `_read_progress` returning `None` for the first second is
     correct rather than a zero. So this test seeds the task upstream would

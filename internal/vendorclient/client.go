@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strings"
@@ -84,6 +85,39 @@ type RipEvent struct {
 	Status     string  `json:"status"`
 	Error      string  `json:"error"`
 }
+
+// UnmarshalJSON preserves upstream's distinction between zero and unknown.
+// Unknown totals/fractions are represented internally as -1/NaN because JSON
+// itself cannot contain either sentinel.
+func (event *RipEvent) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Type       string   `json:"type"`
+		RipID      string   `json:"rip_id"`
+		AdamID     string   `json:"adam_id"`
+		BytesDone  int64    `json:"bytes_done"`
+		BytesTotal *int64   `json:"bytes_total"`
+		Fraction   *float64 `json:"fraction"`
+		Status     string   `json:"status"`
+		Error      string   `json:"error"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	event.Type, event.RipID, event.AdamID = wire.Type, wire.RipID, wire.AdamID
+	event.BytesDone, event.Status, event.Error = wire.BytesDone, wire.Status, wire.Error
+	event.BytesTotal = -1
+	if wire.BytesTotal != nil {
+		event.BytesTotal = *wire.BytesTotal
+	}
+	event.Fraction = math.NaN()
+	if wire.Fraction != nil {
+		event.Fraction = *wire.Fraction
+	}
+	return nil
+}
+
+func (event RipEvent) HasBytesTotal() bool { return event.BytesTotal >= 0 }
+func (event RipEvent) HasFraction() bool   { return !math.IsNaN(event.Fraction) }
 
 type APIError struct {
 	StatusCode int
