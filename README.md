@@ -261,24 +261,17 @@ longer blocks it.
 ## Development
 
 ```bash
-cd hub && uv run pytest -v          # ~880 tests; `--collect-only -q` counts
+cd hub && uv run pytest -v          # adapter seam and deployment contract tests
 ```
 
-`hub/` is the only code here we own. `AppleMusicDecrypt/` and `wrapper/` are upstream projects
-that the build clones at a pinned commit and does not track here.
+The operator-facing hub is the Go code under `cmd/amd-hub` and `internal/`. Python remains
+only in `hub/vendor_adapter` plus the small `hub/hub/ripper_host.py` seam that boots upstream
+AppleMusicDecrypt in-process. `AppleMusicDecrypt/` and `wrapper/` are upstream projects that
+the build clones at a pinned commit and does not track here.
 
 `hub/tests/test_deployment.py` holds the deployment's invariants — the vendor-path derivation,
 `PYTHONPATH`, the config pin, the security posture, the mounts. `hub/deploy/build_gate.py` runs
 as the image's last build step and asserts the same layout from inside the image.
-`hub/deploy/acceptance_check.py` checks the library claims against the real mounted tree:
-
-```bash
-docker compose cp hub/deploy/acceptance_check.py amd-hub:/tmp/acceptance_check.py
-docker compose exec -T amd-hub /opt/venv/bin/python /tmp/acceptance_check.py
-```
-
-Use `docker compose cp`, not `docker cp` — Compose v2 names the container
-`<project>-<service>-<index>`, so `docker cp … amd-hub:` fails with `No such container`.
 
 The library page also carries a **per-root album count**, and that is not decoration. A drive
 that is not plugged in is not necessarily *missing*: Docker's bind-mount autocreate makes the

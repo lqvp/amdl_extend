@@ -38,8 +38,7 @@ ARG WRAPPER_COMMIT=c61dea9a09627300818a026879565a213be54b73
 #   docker compose build
 #
 # The context is the workspace root because of a derivation in the code, not for
-# convenience. `hub/hub/ripper_host.py::_VENDOR_ROOT` and
-# `hub/hub/app.py::vendor_config_path` are both
+# convenience. `hub/hub/ripper_host.py::_VENDOR_ROOT` is
 # `Path(__file__).resolve().parents[2] / "AppleMusicDecrypt"`. With the package installed at
 # /app/hub/hub, parents[2] is /app, so the client has to be at /app/AppleMusicDecrypt for
 # the derivation to hold. Move either tree and the failure is not a "file not found" you can
@@ -489,7 +488,5 @@ EXPOSE 8080
 # no longer the process that owns queue state or serves the operator-facing API.
 CMD ["/app/amd-hub"]
 
-# The build gate, last, so it sees the finished image. AMD_PASSWORD is a throwaway for this
-# step only -- load_settings will not build Settings without one and the gate has to reach
-# vendor_config_path() through the real code path -- and it is never written anywhere.
-RUN AMD_PASSWORD=build-time-check-only /opt/venv/bin/python /app/build_gate.py
+# The build gate, last, so it sees the finished image.
+RUN /opt/venv/bin/python /app/build_gate.py
