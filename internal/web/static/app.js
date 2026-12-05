@@ -110,7 +110,7 @@ function progressText(job) {
 function jobRow(job) {
   const active = activeStatuses.has(job.status);
   const terminal = !active;
-  return `<tr class="${esc(job.status)}">
+  return `<tr id="job-${job.id}" class="${esc(job.status)}">
     <td>${job.id}</td>
     <td><b>${esc(job.title || job.adam_id || job.url)}</b><div class="muted small">${esc(job.url)}</div></td>
     <td>${esc(job.status)}${job.skip_reason ? `<div class="warn small">${esc(job.skip_reason)}</div>` : ''}${job.error ? `<div class="bad small">${esc(job.error)}</div>` : ''}</td>
@@ -179,11 +179,11 @@ function renderQueue() {
     </section>
     <section class="panel" style="margin-top:1rem">
       <div class="row"><h2 class="grow">Active jobs</h2>${state.activeHasMore ? '<button id="more-active">Load more active</button>' : ''}</div>
-      <table><thead><tr><th>ID</th><th>Track</th><th>Status</th><th>Codec</th><th>Progress</th><th></th></tr></thead><tbody>${jobsTable(active, 'No active jobs')}</tbody></table>
+      <table><thead><tr><th>ID</th><th>Track</th><th>Status</th><th>Codec</th><th>Progress</th><th></th></tr></thead><tbody id="active-body">${jobsTable(active, 'No active jobs')}</tbody></table>
     </section>
     <section class="panel" style="margin-top:1rem">
       <div class="row"><h2 class="grow">Terminal history</h2><button id="load-history">${state.historyLoaded ? 'Reload history' : 'Load history'}</button>${state.historyHasMore ? '<button id="more-history">Load older</button>' : ''}</div>
-      <table><thead><tr><th>ID</th><th>Track</th><th>Status</th><th>Codec</th><th>Progress</th><th></th></tr></thead><tbody>${jobsTable(state.history.length ? state.history : terminal, state.historyLoaded ? 'No terminal history' : 'Recent terminal jobs appear here')}</tbody></table>
+      <table><thead><tr><th>ID</th><th>Track</th><th>Status</th><th>Codec</th><th>Progress</th><th></th></tr></thead><tbody id="history-body">${jobsTable(state.history.length ? state.history : terminal, state.historyLoaded ? 'No terminal history' : 'Recent terminal jobs appear here')}</tbody></table>
     </section>
     <section class="panel" style="margin-top:1rem"><h2>Log</h2><div class="log">${state.log.map(esc).join('\n')}</div></section>`;
 
@@ -198,9 +198,42 @@ function renderQueue() {
   if (moreActive) moreActive.onclick = () => loadMoreActive().catch(showError);
   const moreHistory = document.getElementById('more-history');
   if (moreHistory) moreHistory.onclick = () => loadHistory(false).catch(showError);
-  for (const button of document.querySelectorAll('[data-retry]')) button.onclick = () => post(`/api/jobs/${button.dataset.retry}/retry`).catch(showError);
-  for (const button of document.querySelectorAll('[data-cancel]')) button.onclick = () => del(`/api/jobs/${button.dataset.cancel}`).catch(showError);
-  for (const button of document.querySelectorAll('[data-cancel-batch]')) button.onclick = () => post('/api/jobs/cancel', {parent_url: button.dataset.cancelBatch}).then(loadSnapshot).catch(showError);
+  for (const body of [document.getElementById('active-body'), document.getElementById('history-body')]) {
+    if (body) body.onclick = jobAction;
+  }
+}
+
+function jobAction(event) {
+  const button = event.target.closest('button');
+  if (!button) return;
+  if (button.dataset.retry) post(`/api/jobs/${button.dataset.retry}/retry`).catch(showError);
+  else if (button.dataset.cancel) del(`/api/jobs/${button.dataset.cancel}`).catch(showError);
+  else if (button.dataset.cancelBatch) post('/api/jobs/cancel', {parent_url: button.dataset.cancelBatch}).then(loadSnapshot).catch(showError);
+}
+
+function updateJobRow(job) {
+  const row = document.getElementById(`job-${job.id}`);
+  if (!row) return false;
+  const template = document.createElement('template');
+  template.innerHTML = jobRow(job).trim();
+  row.replaceWith(template.content.firstChild);
+  return true;
+}
+
+function appendLogLine(line) {
+  const log = document.querySelector('#main .log');
+  if (!log) return;
+  log.textContent += `${log.textContent ? '\n' : ''}${line}`;
+  log.scrollTop = log.scrollHeight;
+}
+
+let queueRenderTimer = null;
+function scheduleQueueRender() {
+  if (state.tab !== 'queue' || queueRenderTimer) return;
+  queueRenderTimer = setTimeout(() => {
+    queueRenderTimer = null;
+    if (state.tab === 'queue') renderQueue();
+  }, 100);
 }
 
 async function submitJobs(event) {
@@ -381,6 +414,7 @@ function applySnapshot(snapshot) {
 
 function applyFrame(frame) {
   if (frame.kind === 'job' && frame.job) {
+    frame.previousStatus = state.jobs.get(frame.job.id)?.status;
     state.jobs.set(frame.job.id, frame.job);
     if (state.historyLoaded) {
       const index = state.history.findIndex(job => job.id === frame.job.id);
@@ -407,7 +441,18 @@ function applyFrame(frame) {
   }
   if (frame.kind === 'queue-control' && state.snapshot) state.snapshot.queue_paused = frame.paused;
   if (frame.kind === 'batch') loadSnapshot();
-  if (state.tab === 'queue') render();
+  if (state.tab !== 'queue') return;
+  if (frame.kind === 'job' && frame.job) {
+    const previous = frame.previousStatus;
+    if (previous === frame.job.status && updateJobRow(frame.job)) return;
+    if (previous !== undefined) scheduleQueueRender();
+    return;
+  }
+  if (frame.kind === 'log') {
+    appendLogLine(frame.line);
+    return;
+  }
+  scheduleQueueRender();
 }
 
 function connect() {
