@@ -16,6 +16,7 @@ import (
 	"github.com/lqvp/amdl_extend/internal/jobs"
 	"github.com/lqvp/amdl_extend/internal/library"
 	"github.com/lqvp/amdl_extend/internal/resolver"
+	"github.com/lqvp/amdl_extend/internal/wrappers"
 )
 
 type Dependencies struct {
@@ -32,6 +33,9 @@ type Dependencies struct {
 	LibrarySnapshot func() *library.LibraryScan
 	PoolStatus      func() (running, limit int)
 	LaneStatus      func() (running, total int)
+	WrapperPool     *wrappers.Pool
+	WrapperState    *WrapperRuntimeState
+	ResumeWaiting   func() int
 }
 
 type Server struct {
@@ -81,6 +85,16 @@ func (server *Server) routes() {
 	server.mux.HandleFunc("GET /api/library/artists", server.requireAuth(http.HandlerFunc(server.libraryArtists)))
 	server.mux.HandleFunc("POST /api/library/scan", server.requireAuth(http.HandlerFunc(server.libraryScan)))
 	server.mux.HandleFunc("GET /api/library/duplicates", server.requireAuth(http.HandlerFunc(server.libraryDuplicates)))
+	server.mux.HandleFunc("POST /api/wrapper/start", server.requireAuth(http.HandlerFunc(server.wrapperStart)))
+	server.mux.HandleFunc("POST /api/wrapper/stop", server.requireAuth(http.HandlerFunc(server.wrapperStop)))
+	server.mux.HandleFunc("POST /api/wrapper/restart", server.requireAuth(http.HandlerFunc(server.wrapperRestart)))
+	server.mux.HandleFunc("POST /api/wrapper/login", server.requireAuth(http.HandlerFunc(server.wrapperLogin)))
+	server.mux.HandleFunc("POST /api/wrapper/login/2fa", server.requireAuth(http.HandlerFunc(server.wrapper2FA)))
+	server.mux.HandleFunc("GET /api/wrapper/lanes", server.requireAuth(http.HandlerFunc(server.wrapperLanes)))
+	server.mux.HandleFunc("POST /api/wrapper/lanes/{index}/{action}", server.requireAuth(http.HandlerFunc(server.laneLifecycle)))
+	server.mux.HandleFunc("POST /api/wrapper/lanes/{index}/login", server.requireAuth(http.HandlerFunc(server.laneLogin)))
+	server.mux.HandleFunc("POST /api/wrapper/lanes/{index}/login/2fa", server.requireAuth(http.HandlerFunc(server.lane2FA)))
+	server.mux.HandleFunc("GET /api/status", server.requireAuth(http.HandlerFunc(server.wrapperStatus)))
 	server.mux.HandleFunc("POST /api/jobs/cancel", server.requireAuth(http.HandlerFunc(server.cancelJobs)))
 	server.mux.HandleFunc("DELETE /api/jobs/finished", server.requireAuth(http.HandlerFunc(server.deleteFinishedJobs)))
 	server.mux.HandleFunc("DELETE /api/jobs/pending", server.requireAuth(http.HandlerFunc(server.deletePendingJobs)))

@@ -77,7 +77,9 @@ func run() int {
 		defer cancel()
 		_ = wrapperPool.Stop(ctx)
 	}()
+	wrapperState := web.NewWrapperRuntimeState()
 	if err := wrapperPool.Start(context.Background()); err != nil {
+		wrapperState.SetStartupError(err.Error())
 		// A fresh install has no Apple account, and the queue page is how that gets fixed.
 		// Match the Python hub: record the start failure and keep serving rather than
 		// making the whole hub unreachable before login can happen.
@@ -247,7 +249,14 @@ func run() int {
 			RememberLeaves: jobScheduler.RememberLeaves, SetPaused: jobScheduler.SetPaused, PublishJob: publishJob,
 			Events: broker, RecentLog: recentLog,
 			LibraryCurrent: uiScanCache.Current, LibraryRefresh: uiScanCache.Refresh, LibrarySnapshot: uiScanCache.Snapshot,
-			PoolStatus: jobScheduler.PoolStatus,
+			PoolStatus:  jobScheduler.PoolStatus,
+			WrapperPool: wrapperPool, WrapperState: wrapperState, ResumeWaiting: func() int {
+				count, err := store.ResumeWaiting()
+				if err != nil {
+					return 0
+				}
+				return int(count)
+			},
 			LaneStatus: func() (int, int) {
 				running := 0
 				for _, lane := range wrapperPool.Lanes() {
