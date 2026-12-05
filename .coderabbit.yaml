@@ -1,3 +1,5 @@
 reviews:
   auto_review:
     drafts: true
+    base_branches:
+      - '^go-migration$'
