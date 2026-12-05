@@ -380,8 +380,26 @@ function applySnapshot(snapshot) {
 }
 
 function applyFrame(frame) {
-  if (frame.kind === 'job' && frame.job) state.jobs.set(frame.job.id, frame.job);
-  if (frame.kind === 'deleted') for (const id of frame.ids || []) state.jobs.delete(id);
+  if (frame.kind === 'job' && frame.job) {
+    state.jobs.set(frame.job.id, frame.job);
+    if (state.historyLoaded) {
+      const index = state.history.findIndex(job => job.id === frame.job.id);
+      if (activeStatuses.has(frame.job.status)) {
+        if (index >= 0) state.history.splice(index, 1);
+      } else if (index >= 0) {
+        state.history[index] = frame.job;
+      } else if (!state.history.length || frame.job.id > state.history[state.history.length - 1].id || !state.historyHasMore) {
+        state.history.push(frame.job);
+        state.history.sort((a, b) => b.id - a.id);
+      }
+    }
+  }
+  if (frame.kind === 'deleted') {
+    for (const id of frame.ids || []) {
+      state.jobs.delete(id);
+      state.history = state.history.filter(job => job.id !== id);
+    }
+  }
   if (frame.kind === 'log') {
     state.log.push(frame.line);
     state.seq = frame.seq || state.seq;
