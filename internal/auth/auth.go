@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,6 +78,18 @@ func (store *Store) CheckRateLimit(address string, now time.Time) error {
 				delete(store.attempts, key)
 			} else {
 				store.attempts[key] = fresh
+			}
+		}
+		if overflow := len(store.attempts) - 4096; overflow > 0 {
+			keys := make([]string, 0, len(store.attempts))
+			for key := range store.attempts {
+				keys = append(keys, key)
+			}
+			sort.Slice(keys, func(left, right int) bool {
+				return store.attempts[keys[left]][0].Before(store.attempts[keys[right]][0])
+			})
+			for _, key := range keys[:overflow] {
+				delete(store.attempts, key)
 			}
 		}
 	}
