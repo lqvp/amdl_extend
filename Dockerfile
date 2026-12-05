@@ -392,6 +392,10 @@ RUN set -eu; \
 # image has no pytest and no host-relative wrapper path to probe. hub/deploy/ IS copied, but
 # only the one file below, because the gate has to run inside the image it is checking.
 COPY hub/hub /app/hub/hub
+# Not launched by the current entrypoint yet. It is copied now so the migration's
+# structured upstream boundary can already run as `python -m vendor_adapter.app` in
+# the same image, before the Go hub takes over process supervision.
+COPY hub/vendor_adapter /app/hub/vendor_adapter
 COPY hub/deploy/build_gate.py /app/build_gate.py
 
 # PYTHONPATH is /app/hub -- the directory that CONTAINS the package.
