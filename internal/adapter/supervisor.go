@@ -277,16 +277,28 @@ func (s *Supervisor) childExited(child *childProcess) {
 		s.options.LogSink(fmt.Sprintf("vendor adapter exited; restarting in %s", delay))
 	}
 	go func() {
-		timer := time.NewTimer(delay)
-		defer timer.Stop()
-		<-timer.C
-		s.mu.Lock()
-		if s.stopping || s.generation != generation || s.child != nil {
+		for {
+			timer := time.NewTimer(delay)
+			<-timer.C
+			timer.Stop()
+			s.mu.Lock()
+			if s.stopping || s.generation != generation || s.child != nil {
+				s.mu.Unlock()
+				return
+			}
 			s.mu.Unlock()
-			return
+			if _, err := s.spawn(generation); err == nil {
+				return
+			} else if s.options.LogSink != nil {
+				s.options.LogSink(fmt.Sprintf("vendor adapter restart failed: %v", err))
+			}
+			if delay < maxRestartDelay {
+				delay *= 2
+				if delay > maxRestartDelay {
+					delay = maxRestartDelay
+				}
+			}
 		}
-		s.mu.Unlock()
-		_, _ = s.spawn(generation)
 	}()
 }
 
