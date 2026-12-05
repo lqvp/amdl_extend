@@ -238,7 +238,22 @@ RUN set -eux; \
     git -C /app/AppleMusicDecrypt checkout --quiet "$VENDOR_COMMIT"
 
 # ---------------------------------------------------------------------------
-# Stage 3: the runtime image
+# Stage 3: build the Go hub binary
+# ---------------------------------------------------------------------------
+# This is the migration foundation rather than the entrypoint: the Python hub still owns
+# CMD below, while /app/amd-hub is built and shipped so subsequent phases can hand over
+# responsibility without changing the image layout again.
+FROM golang:1.24.10-bookworm AS go-build
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd ./cmd
+COPY internal ./internal
+RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/amd-hub ./cmd/amd-hub
+
+# ---------------------------------------------------------------------------
+# Stage 4: the runtime image
 # ---------------------------------------------------------------------------
 FROM python:3.13-slim
 
@@ -397,6 +412,8 @@ COPY hub/hub /app/hub/hub
 # the same image, before the Go hub takes over process supervision.
 COPY hub/vendor_adapter /app/hub/vendor_adapter
 COPY hub/deploy/build_gate.py /app/build_gate.py
+COPY --from=go-build /out/amd-hub /app/amd-hub
+RUN test -x /app/amd-hub
 
 # PYTHONPATH is /app/hub -- the directory that CONTAINS the package.
 #
