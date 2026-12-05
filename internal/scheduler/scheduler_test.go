@@ -267,7 +267,9 @@ func TestSameAdamIsDeferredWhileAlreadyInFlight(t *testing.T) {
 		{Type: "terminal", RipID: "rip-1", AdamID: "a1", Status: "done"},
 	}}
 	scheduler, store, jobID := schedulerFixture(t, wrappers.Readiness{Kind: "serving"}, ripper)
-	scheduler.registerInFlight("a1", 999)
+	if !scheduler.reserveOrDecline(999, "a1") {
+		t.Fatal("reservation declined")
+	}
 	ran, err := scheduler.RunOnce(context.Background())
 	if err != nil || !ran {
 		t.Fatalf("ran=%v err=%v", ran, err)
@@ -284,5 +286,53 @@ func TestSameAdamIsDeferredWhileAlreadyInFlight(t *testing.T) {
 	job, _ = store.Get(jobID)
 	if job.Status != "done" || len(ripper.started) != 1 {
 		t.Fatalf("job=%#v started=%#v", job, ripper.started)
+	}
+}
+
+func TestReserveOrDeclineIsAtomicAndReleased(t *testing.T) {
+	ripper := &fakeRipper{}
+	scheduler, _, _ := schedulerFixture(t, wrappers.Readiness{Kind: "serving"}, ripper)
+	if !scheduler.reserveOrDecline(1, "a1") {
+		t.Fatal("first reservation declined")
+	}
+	if scheduler.reserveOrDecline(2, "a1") {
+		t.Fatal("second reservation admitted")
+	}
+	scheduler.unregisterInFlight("a1")
+	if !scheduler.reserveOrDecline(2, "a1") {
+		t.Fatal("deferred job was not released")
+	}
+}
+
+func TestCancelledWorkerDoesNotClaimOrFailANewJob(t *testing.T) {
+	ripper := &fakeRipper{}
+	scheduler, store, jobID := schedulerFixture(t, wrappers.Readiness{Kind: "serving"}, ripper)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := scheduler.worker(ctx); err != nil {
+		t.Fatal(err)
+	}
+	job, _ := store.Get(jobID)
+	if job.Status != "queued" || len(ripper.started) != 0 {
+		t.Fatalf("job=%#v started=%#v", job, ripper.started)
+	}
+}
+
+func TestRememberedLeafWinsOverStaleParentExpansion(t *testing.T) {
+	ripper := &fakeRipper{events: []vendorclient.RipEvent{{Type: "terminal", RipID: "rip-1", AdamID: "a1", Status: "done"}}}
+	scheduler, _, jobID := schedulerFixture(t, wrappers.Readiness{Kind: "serving"}, ripper)
+	fresh := jobs.Leaf{AdamID: "a1", Title: "newly added", Codec: "alac", Language: "ja", URL: "fresh", Storefront: "jp"}
+	if err := scheduler.RememberLeaves([]jobs.Leaf{fresh}, []int64{jobID}); err != nil {
+		t.Fatal(err)
+	}
+	scheduler.expand = func(context.Context, string, string, string) ([]jobs.Leaf, error) {
+		return nil, errors.New("stale expansion must not be used")
+	}
+	ran, err := scheduler.RunOnce(context.Background())
+	if err != nil || !ran {
+		t.Fatalf("ran=%v err=%v", ran, err)
+	}
+	if len(ripper.started) != 1 || ripper.started[0].Title != "newly added" {
+		t.Fatalf("started=%#v", ripper.started)
 	}
 }

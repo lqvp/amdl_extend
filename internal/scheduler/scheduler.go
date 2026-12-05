@@ -27,6 +27,8 @@ const (
 	DefaultDrainTimeout  = 300 * time.Second
 	NotificationTimeout  = 5 * time.Second
 	maxProgressSeenItems = 1024
+	maxLeafItems         = 1024
+	maxExpansionItems    = 16
 )
 
 var codecFailureMarkers = []string{"Audio codec '", "Lossless audio does not exist"}
@@ -74,14 +76,18 @@ type Scheduler struct {
 	notificationURL string
 	hooks           Hooks
 
-	mu           sync.Mutex
-	paused       bool
-	stopping     bool
-	runCancel    context.CancelFunc
-	inFlight     map[string]int64
-	declined     map[int64]string
-	progressSeen map[int64]progressSeen
-	expansions   map[expansionKey]*expansionCall
+	mu               sync.Mutex
+	paused           bool
+	stopping         bool
+	runCancel        context.CancelFunc
+	inFlight         map[string]int64
+	declined         map[int64]string
+	progressSeen     map[int64]progressSeen
+	leaves           map[int64]jobs.Leaf
+	leafOrder        []int64
+	expansions       map[expansionKey]*expansionCall
+	expansionOrder   []expansionKey
+	durationsWritten map[expansionKey]bool
 }
 
 type progressSeen struct {
@@ -96,9 +102,10 @@ type expansionKey struct {
 }
 
 type expansionCall struct {
-	done   chan struct{}
-	leaves []jobs.Leaf
-	err    error
+	done          chan struct{}
+	leaves        []jobs.Leaf
+	err           error
+	baselineJobID int64
 }
 
 func New(options Options) *Scheduler {
@@ -120,7 +127,7 @@ func New(options Options) *Scheduler {
 		concurrency: options.Concurrency, codecFallback: options.CodecFallback,
 		drainTimeout: options.DrainTimeout, notificationURL: options.NotificationURL,
 		hooks: options.Hooks, inFlight: map[string]int64{}, declined: map[int64]string{}, progressSeen: map[int64]progressSeen{},
-		expansions: map[expansionKey]*expansionCall{},
+		leaves: map[int64]jobs.Leaf{}, expansions: map[expansionKey]*expansionCall{}, durationsWritten: map[expansionKey]bool{},
 	}
 }
 
@@ -242,6 +249,10 @@ func (scheduler *Scheduler) StopAndDrain(ctx context.Context) error {
 		if cancel != nil {
 			cancel()
 		}
+		// Cancellation is not complete until every worker has written its terminal
+		// row. Returning earlier would leave `running` rows for boot-time recovery,
+		// which the drain contract explicitly reserves for process interruption.
+		<-done
 		return fmt.Errorf("scheduler drain timed out after %s", scheduler.drainTimeout)
 	case <-ctx.Done():
 		return ctx.Err()
@@ -330,12 +341,8 @@ func (scheduler *Scheduler) RunOnce(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	adamID := adamID(job)
-	if adamID != "" && scheduler.inFlightJob(adamID) != 0 {
-		scheduler.decline(job.ID, adamID)
+	if adamID != "" && !scheduler.reserveOrDecline(job.ID, adamID) {
 		return true, scheduler.mark(job.ID, "queued", nil)
-	}
-	if adamID != "" {
-		scheduler.registerInFlight(adamID, job.ID)
 	}
 	defer func() {
 		if adamID != "" {
@@ -359,6 +366,9 @@ func (scheduler *Scheduler) worker(ctx context.Context) error {
 				continue
 			}
 		}
+		if ctx.Err() != nil {
+			return nil
+		}
 		excluded := scheduler.declinedIDs()
 		job, err := scheduler.store.ClaimNext(excluded...)
 		if err != nil {
@@ -373,17 +383,13 @@ func (scheduler *Scheduler) worker(ctx context.Context) error {
 			}
 		}
 		adamID := adamID(job)
-		if adamID != "" && scheduler.inFlightJob(adamID) != 0 {
-			scheduler.decline(job.ID, adamID)
-			_ = scheduler.mark(job.ID, "queued", nil)
-			continue
-		}
 		if scheduler.isDeclined(job.ID) {
 			_ = scheduler.mark(job.ID, "queued", nil)
 			continue
 		}
-		if adamID != "" {
-			scheduler.registerInFlight(adamID, job.ID)
+		if adamID != "" && !scheduler.reserveOrDecline(job.ID, adamID) {
+			_ = scheduler.mark(job.ID, "queued", nil)
+			continue
 		}
 		err = scheduler.execute(ctx, *job)
 		if adamID != "" {
@@ -408,16 +414,20 @@ func adamID(job *jobs.Job) string {
 	return *job.AdamID
 }
 
-func (scheduler *Scheduler) inFlightJob(adamID string) int64 {
+// reserveOrDecline atomically either reserves the adam_id or records this job as
+// deferred behind the row already using it. Splitting those two operations is the
+// race that lets two codecs enter upstream's adam_id-keyed task table together.
+func (scheduler *Scheduler) reserveOrDecline(jobID int64, adamID string) bool {
 	scheduler.mu.Lock()
-	defer scheduler.mu.Unlock()
-	return scheduler.inFlight[adamID]
-}
-
-func (scheduler *Scheduler) decline(jobID int64, adamID string) {
-	scheduler.mu.Lock()
-	scheduler.declined[jobID] = adamID
+	if _, exists := scheduler.inFlight[adamID]; exists {
+		scheduler.declined[jobID] = adamID
+		scheduler.mu.Unlock()
+		return false
+	}
+	scheduler.inFlight[adamID] = jobID
 	scheduler.mu.Unlock()
+	scheduler.publishPool()
+	return true
 }
 
 func (scheduler *Scheduler) isDeclined(jobID int64) bool {
@@ -437,13 +447,6 @@ func (scheduler *Scheduler) declinedIDs() []int64 {
 	return ids
 }
 
-func (scheduler *Scheduler) registerInFlight(adamID string, jobID int64) {
-	scheduler.mu.Lock()
-	scheduler.inFlight[adamID] = jobID
-	scheduler.mu.Unlock()
-	scheduler.publishPool()
-}
-
 func (scheduler *Scheduler) unregisterInFlight(adamID string) {
 	scheduler.mu.Lock()
 	delete(scheduler.inFlight, adamID)
@@ -459,8 +462,14 @@ func (scheduler *Scheduler) unregisterInFlight(adamID string) {
 func (scheduler *Scheduler) execute(ctx context.Context, job jobs.Job) error {
 	leaf, err := scheduler.leafFor(ctx, job)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
 		message := fmt.Sprintf("adam_id=%s could not be expanded from %s any more: %v", adamID(&job), job.ParentURL, err)
 		return scheduler.mark(job.ID, "failed", map[string]any{"error": message})
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if !job.Force && !leaf.IsMusicVideo {
 		skipReason, duplicate, err := scheduler.duplicate(ctx, *leaf)
@@ -470,6 +479,9 @@ func (scheduler *Scheduler) execute(ctx context.Context, job jobs.Job) error {
 		if duplicate {
 			return scheduler.mark(job.ID, "skipped", map[string]any{"skip_reason": skipReason})
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	readiness := scheduler.readiness(ctx)
 	if readiness.Kind != "serving" {
@@ -560,6 +572,9 @@ func abs(value float64) float64 {
 }
 
 func (scheduler *Scheduler) handleFailure(ctx context.Context, job jobs.Job, cause error) error {
+	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+		return cause
+	}
 	readiness := scheduler.readiness(ctx)
 	if readiness.Kind != "serving" {
 		return scheduler.park(job, cause, readiness)
@@ -634,42 +649,133 @@ func (scheduler *Scheduler) retryWithLegacyCodec(ctx context.Context, job jobs.J
 }
 
 func (scheduler *Scheduler) leafFor(ctx context.Context, job jobs.Job) (*jobs.Leaf, error) {
+	if leaf, ok := scheduler.rememberedLeaf(job.ID); ok {
+		if job.DurationMS == nil && leaf.DurationMS != nil {
+			_ = scheduler.store.SetDuration(job.ID, leaf.DurationMS)
+		}
+		return &leaf, nil
+	}
 	if scheduler.expand == nil {
 		return nil, fmt.Errorf("no parent expansion function is configured")
 	}
 	key := expansionKey{parentURL: job.ParentURL, codec: job.Codec, language: job.Language}
-	leaves, err := scheduler.resolveExpansion(ctx, key)
-	if err != nil {
-		return nil, err
-	}
-	durations := map[string]int64{}
-	for _, leaf := range leaves {
-		if leaf.AdamID != "" && leaf.DurationMS != nil {
-			durations[leaf.AdamID] = *leaf.DurationMS
+	var leaves []jobs.Leaf
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		var baselineJobID int64
+		leaves, baselineJobID, err = scheduler.resolveExpansion(ctx, key)
+		if err != nil {
+			return nil, err
 		}
+		// A row created after the cached walk began may belong to a newly edited
+		// playlist. Refresh once rather than applying the older listing to it.
+		if job.ID <= baselineJobID {
+			break
+		}
+		scheduler.invalidateExpansion(key)
 	}
-	_, _ = scheduler.store.SetDurations(job.ParentURL, durations)
+	if !scheduler.durationsWereWritten(key) {
+		durations := map[string]int64{}
+		for _, leaf := range leaves {
+			if leaf.AdamID != "" && leaf.DurationMS != nil {
+				durations[leaf.AdamID] = *leaf.DurationMS
+			}
+		}
+		_, _ = scheduler.store.SetDurations(job.ParentURL, durations)
+		scheduler.markDurationsWritten(key)
+	}
 	for _, leaf := range leaves {
 		if leaf.AdamID == adamID(&job) && leaf.Codec == job.Codec {
+			scheduler.rememberLeaf(job.ID, leaf)
 			return &leaf, nil
 		}
 	}
 	return nil, fmt.Errorf("the parent expansion no longer lists this track in codec %s", job.Codec)
 }
 
-func (scheduler *Scheduler) resolveExpansion(ctx context.Context, key expansionKey) ([]jobs.Leaf, error) {
+// RememberLeaves holds the exact expansion rows that created jobs. It is what
+// lets a freshly re-submitted playlist use today's track list even while the
+// parent expansion cache still exists for restart recovery of older rows.
+func (scheduler *Scheduler) RememberLeaves(leaves []jobs.Leaf, createdIDs []int64) error {
+	byKey := map[string]jobs.Leaf{}
+	for _, leaf := range leaves {
+		byKey[leaf.AdamID+"\x00"+leaf.Codec] = leaf
+	}
+	for _, jobID := range createdIDs {
+		job, err := scheduler.store.Get(jobID)
+		if err != nil {
+			return err
+		}
+		leaf, ok := byKey[adamID(job)+"\x00"+job.Codec]
+		if !ok {
+			continue
+		}
+		scheduler.rememberLeaf(jobID, leaf)
+		if job.DurationMS == nil && leaf.DurationMS != nil {
+			if err := scheduler.store.SetDuration(jobID, leaf.DurationMS); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (scheduler *Scheduler) rememberedLeaf(jobID int64) (jobs.Leaf, bool) {
+	scheduler.mu.Lock()
+	defer scheduler.mu.Unlock()
+	leaf, ok := scheduler.leaves[jobID]
+	return leaf, ok
+}
+
+func (scheduler *Scheduler) rememberLeaf(jobID int64, leaf jobs.Leaf) {
+	scheduler.mu.Lock()
+	defer scheduler.mu.Unlock()
+	if _, exists := scheduler.leaves[jobID]; !exists {
+		scheduler.leafOrder = append(scheduler.leafOrder, jobID)
+	}
+	scheduler.leaves[jobID] = leaf
+	for len(scheduler.leafOrder) > maxLeafItems {
+		oldest := scheduler.leafOrder[0]
+		scheduler.leafOrder = scheduler.leafOrder[1:]
+		delete(scheduler.leaves, oldest)
+	}
+}
+
+func (scheduler *Scheduler) durationsWereWritten(key expansionKey) bool {
+	scheduler.mu.Lock()
+	defer scheduler.mu.Unlock()
+	return scheduler.durationsWritten[key]
+}
+
+func (scheduler *Scheduler) markDurationsWritten(key expansionKey) {
+	scheduler.mu.Lock()
+	scheduler.durationsWritten[key] = true
+	scheduler.mu.Unlock()
+}
+
+func (scheduler *Scheduler) resolveExpansion(ctx context.Context, key expansionKey) ([]jobs.Leaf, int64, error) {
 	scheduler.mu.Lock()
 	if call, ok := scheduler.expansions[key]; ok {
 		scheduler.mu.Unlock()
 		select {
 		case <-call.done:
-			return call.leaves, call.err
+			return call.leaves, call.baselineJobID, call.err
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, 0, ctx.Err()
 		}
 	}
-	call := &expansionCall{done: make(chan struct{})}
+	baselineJobID, err := scheduler.store.MaxJobID()
+	if err != nil {
+		return nil, 0, err
+	}
+	call := &expansionCall{done: make(chan struct{}), baselineJobID: baselineJobID}
 	scheduler.expansions[key] = call
+	scheduler.expansionOrder = append(scheduler.expansionOrder, key)
+	for len(scheduler.expansionOrder) > maxExpansionItems {
+		oldest := scheduler.expansionOrder[0]
+		scheduler.expansionOrder = scheduler.expansionOrder[1:]
+		delete(scheduler.expansions, oldest)
+	}
 	scheduler.mu.Unlock()
 
 	leaves, err := scheduler.expand(ctx, key.parentURL, key.codec, key.language)
@@ -683,7 +789,13 @@ func (scheduler *Scheduler) resolveExpansion(ctx context.Context, key expansionK
 	call.err = err
 	close(call.done)
 	scheduler.mu.Unlock()
-	return leaves, err
+	return leaves, baselineJobID, err
+}
+
+func (scheduler *Scheduler) invalidateExpansion(key expansionKey) {
+	scheduler.mu.Lock()
+	delete(scheduler.expansions, key)
+	scheduler.mu.Unlock()
 }
 
 func (scheduler *Scheduler) AnnounceIfIdle(ctx context.Context) error {
