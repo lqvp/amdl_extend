@@ -3,9 +3,10 @@ package config
 import (
 	"crypto/rand"
 	"fmt"
+	"math"
 	"os"
-	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -150,7 +151,7 @@ func portValue(env map[string]string, key string, fallback int) (int, error) {
 	if raw == "" {
 		return fallback, nil
 	}
-	value, err := strconv.Atoi(raw)
+	value, err := pythonInt(raw)
 	if err != nil {
 		return 0, fmt.Errorf("%s must be an integer, got %q", key, raw)
 	}
@@ -199,7 +200,7 @@ func laneCount(env map[string]string) (int, error) {
 	if raw == "" {
 		return DefaultWrapperLanes, nil
 	}
-	count, err := strconv.Atoi(raw)
+	count, err := pythonInt(raw)
 	if err != nil {
 		return 0, fmt.Errorf("AMD_WRAPPER_LANES must be a whole number, got %q", raw)
 	}
@@ -217,7 +218,7 @@ func concurrency(env map[string]string) (int, error) {
 	if raw == "" {
 		return DefaultRipConcurrency, nil
 	}
-	count, err := strconv.Atoi(raw)
+	count, err := pythonInt(raw)
 	if err != nil {
 		return 0, fmt.Errorf("AMD_RIP_CONCURRENCY must be a whole number, got %q", raw)
 	}
@@ -232,7 +233,7 @@ func m3u8Count(env map[string]string) (int, error) {
 	if raw == "" {
 		return 0, nil
 	}
-	value, err := strconv.Atoi(raw)
+	value, err := pythonInt(raw)
 	if err != nil {
 		return 0, fmt.Errorf("AMD_M3U8_CONCURRENCY must be an integer, got %q", raw)
 	}
@@ -240,6 +241,64 @@ func m3u8Count(env map[string]string) (int, error) {
 		return 0, fmt.Errorf("AMD_M3U8_CONCURRENCY must be between 1 and 16, or 0 for auto, got %d", value)
 	}
 	return value, nil
+}
+
+// pythonInt accepts the decimal spellings Python int(str) accepts: Unicode
+// decimal digits, surrounding Python whitespace, a sign, and single underscores
+// between digits. strconv does not accept any of those even though the Python
+// configuration loader does.
+func pythonInt(raw string) (int, error) {
+	trimmed := strings.TrimFunc(raw, isPythonWhitespace)
+	if trimmed == "" {
+		return 0, fmt.Errorf("empty integer")
+	}
+	sign := 1
+	if trimmed[0] == '+' || trimmed[0] == '-' {
+		if trimmed[0] == '-' {
+			sign = -1
+		}
+		trimmed = trimmed[1:]
+	}
+	if trimmed == "" {
+		return 0, fmt.Errorf("sign without digits")
+	}
+
+	parts := strings.Split(trimmed, "_")
+	value := 0
+	for _, part := range parts {
+		if part == "" {
+			return 0, fmt.Errorf("underscore must separate digits")
+		}
+		for _, char := range part {
+			if !unicode.IsDigit(char) {
+				return 0, fmt.Errorf("non-decimal character %q", char)
+			}
+			zero := char
+			for zero > 0 && unicode.IsDigit(zero-1) {
+				zero--
+			}
+			digit := int(char - zero)
+			if value > (math.MaxInt-digit)/10 {
+				return 0, fmt.Errorf("integer overflows int")
+			}
+			value = value*10 + digit
+		}
+	}
+	return sign * value, nil
+}
+
+func isPythonWhitespace(char rune) bool {
+	if char >= 0x09 && char <= 0x0d {
+		return true
+	}
+	if char >= 0x1c && char <= 0x1f {
+		return true
+	}
+	switch char {
+	case ' ', 0x85, 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000:
+		return true
+	}
+	return char >= 0x2000 && char <= 0x200a
 }
 
 func sessionSecret(env map[string]string) ([]byte, error) {

@@ -78,6 +78,50 @@ func TestSessionSecretLengthCountsCharactersNotBytes(t *testing.T) {
 	}
 }
 
+func TestPythonIntegerSpellings(t *testing.T) {
+	cases := []struct {
+		key   string
+		raw   string
+		value int
+	}{
+		{"AMD_PORT", "８０８０", 8080},
+		{"AMD_PORT", "8_080", 8080},
+		{"AMD_PORT", " 8080\u2003", 8080},
+		{"AMD_WRAPPER_LANES", "２", 2},
+		{"AMD_RIP_CONCURRENCY", "1_2", 12},
+		{"AMD_M3U8_CONCURRENCY", "١٦", 16},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.key+"/"+testCase.raw, func(t *testing.T) {
+			env := validEnv()
+			env[testCase.key] = testCase.raw
+			settings, err := LoadFrom(env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := map[string]int{
+				"AMD_PORT":             settings.Port,
+				"AMD_WRAPPER_LANES":    settings.WrapperLanes,
+				"AMD_RIP_CONCURRENCY":  settings.RipConcurrency,
+				"AMD_M3U8_CONCURRENCY": settings.M3U8Concurrency,
+			}[testCase.key]
+			if got != testCase.value {
+				t.Fatalf("parsed value = %d, want %d", got, testCase.value)
+			}
+		})
+	}
+
+	for _, raw := range []string{"_1", "1_", "1__2", "²"} {
+		t.Run("invalid/"+raw, func(t *testing.T) {
+			env := validEnv()
+			env["AMD_PORT"] = raw
+			if _, err := LoadFrom(env); err == nil {
+				t.Fatal("invalid Python integer spelling accepted")
+			}
+		})
+	}
+}
+
 func TestLoadBooleanSpellingsAndGeneratedSecret(t *testing.T) {
 	env := validEnv()
 	delete(env, "AMD_SESSION_SECRET")
