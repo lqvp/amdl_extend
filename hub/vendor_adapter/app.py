@@ -14,6 +14,7 @@ import dataclasses
 import ipaddress
 import json
 import os
+import socket
 import stat
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -482,24 +483,41 @@ def create_app(
     return app
 
 
+def bind_private_unix_socket(path: str) -> socket.socket:
+    # `abspath` normalizes relative paths without resolving the final symlink. Resolving it
+    # would turn a malicious link at the configured path into an unlink of its victim.
+    socket_path = os.path.abspath(os.path.expanduser(path))
+    if os.path.lexists(socket_path):
+        mode = os.lstat(socket_path).st_mode
+        if not stat.S_ISSOCK(mode):
+            raise RuntimeError(
+                f"AMD_ADAPTER_SOCKET={socket_path} exists and is not a socket; refusing to delete it"
+            )
+        os.unlink(socket_path)
+
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        # Restrict only the bind. Leaving umask 077 in force would make every later download
+        # unreadable to host-side players running as another UID.
+        previous_umask = os.umask(0o077)
+        try:
+            listener.bind(socket_path)
+        finally:
+            os.umask(previous_umask)
+    except Exception:
+        listener.close()
+        raise
+    return listener
+
+
 def main() -> None:
     socket_path = os.environ.get("AMD_ADAPTER_SOCKET")
     auth_token = os.environ.get("AMD_ADAPTER_TOKEN", "")
     app = create_app(auth_token=auth_token)
     if socket_path:
-        # Resolve before RipperHost changes the process CWD into the vendor tree.
-        socket_path = str(Path(socket_path).expanduser().resolve(strict=False))
-        if os.path.lexists(socket_path):
-            mode = os.lstat(socket_path).st_mode
-            if not stat.S_ISSOCK(mode):
-                raise RuntimeError(
-                    f"AMD_ADAPTER_SOCKET={socket_path} exists and is not a socket; refusing to delete it"
-                )
-            os.unlink(socket_path)
-        # The adapter is a machine boundary, not a shared local service. A socket created
-        # under the process umask 077 is not connectable by other users even in a shared dir.
-        os.umask(0o077)
-        uvicorn.run(app, uds=socket_path, log_level=os.environ.get("AMD_ADAPTER_LOG_LEVEL", "info"))
+        # Bind before RipperHost changes the process CWD into the vendor tree.
+        listener = bind_private_unix_socket(socket_path)
+        uvicorn.run(app, fd=listener.fileno(), log_level=os.environ.get("AMD_ADAPTER_LOG_LEVEL", "info"))
     else:
         host = os.environ.get("AMD_ADAPTER_HOST", "127.0.0.1")
         if not is_loopback_host(host) and not auth_token:

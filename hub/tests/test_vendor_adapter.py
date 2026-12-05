@@ -8,12 +8,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import socket
+import stat
 import time
 
+import pytest
 from fastapi.testclient import TestClient
 
 from vendor_adapter.app import (
     RipRecord,
+    bind_private_unix_socket,
     configured_m3u8_concurrency,
     create_app,
     event_stream,
@@ -286,6 +291,37 @@ def test_progress_history_keeps_only_the_latest_progress_event():
         record.publish({"type": "progress", "rip_id": "rip", "adam_id": "a", "bytes_done": done})
     assert len(record.history) == 1
     assert record.history[0]["bytes_done"] == 30
+
+
+def test_unix_socket_bind_is_private_without_leaking_umask(tmp_path):
+    original_umask = os.umask(0o022)
+    os.umask(original_umask)
+    path = tmp_path / "adapter.sock"
+
+    listener = bind_private_unix_socket(str(path))
+    try:
+        assert stat.S_IMODE(os.lstat(path).st_mode) == 0o700
+        after_umask = os.umask(0o022)
+        os.umask(after_umask)
+        assert after_umask == original_umask
+    finally:
+        listener.close()
+
+
+def test_unix_socket_bind_refuses_a_symlink_to_another_socket(tmp_path):
+    victim_path = tmp_path / "victim.sock"
+    victim = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    victim.bind(str(victim_path))
+    link_path = tmp_path / "adapter.sock"
+    link_path.symlink_to(victim_path)
+
+    try:
+        with pytest.raises(RuntimeError, match="not a socket"):
+            bind_private_unix_socket(str(link_path))
+        assert victim_path.exists()
+        assert link_path.is_symlink()
+    finally:
+        victim.close()
 
 
 async def test_event_stream_reads_terminal_queued_while_history_replays():
