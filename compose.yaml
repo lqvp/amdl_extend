@@ -273,16 +273,11 @@ services:
 
     # SINGLE PROCESS, and it is not configurable from here.
     #
-    # `--workers 1` is deliberately absent from this file and must not be added to it. It
-    # lives inside `hub.app.main()`, which passes `workers=1` to uvicorn, so a second worker
-    # cannot be requested by editing compose -- which matters, because everything the app
-    # owns lives on `app.state`: the event broker, the job store, the leaf registry, the
-    # scheduler and the session generation. Two workers would be two of each -- two
-    # schedulers racing `claim_next` (which is atomic, so no double rip, but two leaf
-    # registries, so a job could be claimed by a worker that never expanded it) and two
-    # session generations, so a logout on one would not revoke a session minted by the
-    # other. Scaling out needs the out-of-process broker and a real session table first, not
-    # a number in a YAML file.
+    # The Go entrypoint is deliberately one process. It owns the event broker, job store,
+    # leaf registry, scheduler and session generation in memory, so a replica or scale
+    # setting would create independent schedulers and session generations rather than extra
+    # capacity. Scaling out needs an out-of-process broker and a real session table first,
+    # not a number in a YAML file.
     #
     # Do not reach for `deploy.replicas` or a `--scale` to "use the other cores". See above.
 
@@ -291,9 +286,9 @@ services:
       # right target: this check runs before anybody has logged in, and /api/status would be
       # a 401 that looked like a broken container.
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/health"]
-      # start_period is not decoration, and the number is not a guess. uvicorn does not bind
-      # its socket until the ASGI lifespan's startup has finished, and the lifespan's first
-      # step is `await supervisor.start()`, which polls the wrapper for up to
+      # start_period is not decoration, and the number is not a guess. The Go hub does not
+      # bind its socket until wrapper startup has finished, and that startup polls the
+      # wrapper for up to
       # startup_timeout = 60 s. The launcher itself takes 12-19 s to serve, so on
       # a host with no Apple account the port is not open for roughly the full 60 s: the
       # wrapper comes up, answers /status with regions: [], and the gate correctly refuses to
@@ -304,7 +299,7 @@ services:
       timeout: 5s
       retries: 5
 
-    # 330 s, and the arithmetic is app/app.py's: DRAIN_TIMEOUT_SECONDS = 300 for a rip that is
+    # 330 s, and the arithmetic is the scheduler's: DRAIN_TIMEOUT_SECONDS = 300 for a rip that is
     # in flight, plus the supervisor's own STOP_TIMEOUT = 15 for the launcher's SIGTERM.
     # Docker's default grace is 10 s, which would SIGKILL a real download ten seconds in --
     # and a SIGKILLed job leaves a row in `running` that nothing reaps, because `claim_next`

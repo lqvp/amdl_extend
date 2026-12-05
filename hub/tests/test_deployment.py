@@ -625,10 +625,10 @@ def test_runtime_write_root_validation_replaces_the_documented_todo():
     """The operator-edited roots are guarded in the actual startup path now."""
     text = ENV_EXAMPLE.read_text(encoding="utf-8")
     assert "TODO(spec §8.1, Phase 2)" not in text
-    source = (REPO_ROOT / "hub" / "hub" / "app.py").read_text(encoding="utf-8")
-    assert "validate_download_root(state.ripper_config_path, state.settings.library_roots)" in source
-    assert source.index("validate_download_root(state.ripper_config_path") < source.index(
-        "await state.supervisor.start()"
+    source = (REPO_ROOT / "cmd" / "amd-hub" / "main.go").read_text(encoding="utf-8")
+    assert "config.ValidateDownloadRoot(settings.VendorConfig, settings.LibraryRoots)" in source
+    assert source.index("config.ValidateDownloadRoot(settings.VendorConfig") < source.index(
+        "wrapperPool.Start"
     ), "the root check must happen before starting the wrapper"
 
     # The false rationale must remain gone from both files that carried it.
@@ -750,6 +750,8 @@ def _names_load_settings_reads() -> set[str]:
                 and node.args[0].value.startswith("AMD_")
             ):
                 names.add(node.args[0].value)
+    go_source = (REPO_ROOT / "internal" / "config" / "config.go").read_text(encoding="utf-8")
+    names.update(re.findall(r'"((?:AMD)_[A-Z0-9_]+)"', go_source))
     return names
 
 
@@ -1124,33 +1126,13 @@ def test_only_8080_is_published_and_the_wrapper_never_is():
 
 
 def test_one_process_and_the_setting_is_not_reachable_from_compose():
-    """`--workers 1` lives in `hub.app.main()`, and that is deliberate.
-
-    Everything the app owns is on `app.state` -- the WebSocket broker, the job store, the leaf
-    registry, the scheduler, the session generation. Two workers would be two of each: two
-    schedulers racing `claim_next` (atomic, so no double rip, but two leaf registries, so a
-    job could be claimed by a worker that never expanded it) and two session generations, so
-    a logout on one would not revoke a session minted by the other.
-
-    So the requirement is two-sided: `CMD` must go through `main()` rather than a bare
-    `uvicorn` invocation that could grow a flag, and no compose file may offer a way to ask
-    for more.
-    """
+    """The image starts exactly one hub process, and compose cannot turn it into several."""
     raw_cmd = next(args for verb, args in _dockerfile_instructions() if verb == "CMD")
     cmd = json.loads(raw_cmd)  # exec form, so the arguments are a real list
-    assert cmd[-3:] == ["-m", "hub.app"] or cmd[-2:] == ["-m", "hub.app"], (
-        f"CMD should be `python -m hub.app`, not {cmd!r}"
+    assert cmd == ["/app/amd-hub"], (
+        f"CMD should run the Go hub binary directly, not {cmd!r}"
     )
-    assert "hub.app" in cmd, (
-        f"CMD should run the module's own entry point, not {cmd!r}"
-    )
-    assert "uvicorn" not in " ".join(cmd), (
-        "`uvicorn hub.app:app` would take --workers from the command line, which is a knob "
-        "this deployment must not have"
-    )
-    assert "workers=1" in (REPO_ROOT / "hub" / "hub" / "app.py").read_text(encoding="utf-8"), (
-        "main() has to pass workers=1; that is where the single-process rule is enforced"
-    )
+    assert "uvicorn" not in " ".join(cmd)
     for compose_path in (COMPOSE,):
         raw = compose_path.read_text(encoding="utf-8")
         for forbidden in ("replicas", "--scale", "workers"):

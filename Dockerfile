@@ -240,9 +240,8 @@ RUN set -eux; \
 # ---------------------------------------------------------------------------
 # Stage 3: build the Go hub binary
 # ---------------------------------------------------------------------------
-# This is the migration foundation rather than the entrypoint: the Python hub still owns
-# CMD below, while /app/amd-hub is built and shipped so subsequent phases can hand over
-# responsibility without changing the image layout again.
+# This binary is the container entrypoint. Python remains in the image only as the
+# supervised vendor adapter runtime for AppleMusicDecrypt, not as the hub.
 FROM golang:1.24.10-bookworm AS go-build
 
 WORKDIR /src
@@ -263,8 +262,8 @@ FROM python:3.13-slim
 # ffmpeg: Phase 3's post-save ALAC integrity check. Upstream treats a missing ffmpeg as a
 # warning rather than an error, so this is a convenience today and a requirement later --
 # but it is cheap now and expensive to retrofit, which is the plan's reason for including it.
-# uv: build-time only. The venv is at /opt/venv and CMD calls its python directly, so nothing
-# re-resolves the lock at container start.
+# uv: build-time only. The venv is at /opt/venv and the Go hub passes its python to the
+# vendor adapter child process, so nothing re-resolves the lock at container start.
 RUN apt-get update \
     && apt-get install --no-install-recommends --yes \
         ca-certificates \
@@ -479,17 +478,17 @@ ENV AMD_PORT=8080
 # reports the root as degraded, and scans nothing -- so the bind is not optional in
 # practice, only in syntax.
 ENV AMD_LIBRARY_ROOTS=${AMD_DOWNLOAD_ROOT}
+ENV AMD_VENDOR_CONFIG=/app/AppleMusicDecrypt/config.toml
+ENV AMD_ADAPTER_PYTHON=/opt/venv/bin/python
+ENV AMD_ADAPTER_SOCKET=/data/adapter.sock
 
 EXPOSE 8080
 
-# `python -m hub.app`, not `uvicorn hub.app:app`. main() reads the environment and serves on
-# one worker, so the settings and the lifespan the process actually runs are the ones the
-# factory was handed. A `--workers 1` that lives only in a compose file is a default someone
-# can raise, and the broker, the job store, the leaf registry, the scheduler and the session
-# generation all live on app.state -- so a second worker would be a second of each of those:
-# two schedulers claiming jobs, two leaf registries, and a logout that revokes only the
-# sessions its own worker minted.
-CMD ["/opt/venv/bin/python", "-m", "hub.app"]
+# The Go hub is the single entrypoint. It owns the broker, job store, scheduler, sessions
+# and wrapper supervision in one process, then starts the Python vendor adapter as a child
+# for the upstream AppleMusicDecrypt boundary. Python is therefore still present, but it is
+# no longer the process that owns queue state or serves the operator-facing API.
+CMD ["/app/amd-hub"]
 
 # The build gate, last, so it sees the finished image. AMD_PASSWORD is a throwaway for this
 # step only -- load_settings will not build Settings without one and the gate has to reach

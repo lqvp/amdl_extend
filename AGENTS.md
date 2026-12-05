@@ -8,8 +8,9 @@ facts that are hard to infer from the code.
 
 `origin/arena/01a0e5ba-amdl-extend` holds 13 commits that port `hub/` to Go (34 `.go` files,
 last touched 2026-09-28, 36 commits behind this branch). **It is abandoned, not pending** —
-the Python hub is the hub. Nothing on the current branch depends on it, `git ls-files '*.go'`
-is empty here, and `main`/`master` never carried it.
+do not revive those commits as implementation input. The current Go migration is the new
+implementation under `cmd/amd-hub` and `internal/`, with the Python hub retained only where
+the vendor adapter still needs it during the transition.
 
 This paragraph exists because the branch is the single largest undocumented thing in the
 repository: a reader who finds it in `git branch -r` has no way to tell "work in progress I
@@ -186,20 +187,17 @@ cd hub && uv run pytest -v                   # ~880 tests; `--collect-only -q` c
   single-uid map, so a non-root container cannot write a root-owned rootfs.
 - **No `network_mode: host`.** The launcher does not unshare a network
   namespace, so `host` would put its bind on the host's loopback.
-- **One process.** `--workers 1` lives in `hub.app.main()`.
+- **One process.** The image entrypoint is the Go `/app/amd-hub` binary; do not add replicas, scaling flags or a second hub process.
 - **Both `security_opt` values are mandatory** and `cap_add` must stay absent.
 - **The Apple token DB is not on `/data`.** The launcher chroots *before*
   resolving `--base-dir`, so it needs the `wrapper-data` volume at
   `/opt/wrapper/rootfs/data`.
 - **Boot time:** ~65–75 s with no Apple account, ~20 s with one logged in.
   `start_period: 120s` covers the no-account case.
-- **Closing `/queue` tabs still shortens a stop, but no longer unblocks one.** uvicorn 0.54
-  fails the WebSocket protocol with 1012 on shutdown, so an open tab cannot hold the process;
-  `timeout_graceful_shutdown=15` caps that wait, and closing the tabs is what avoids it. The
-  drain after it is separate: in-flight downloads get up to 300 s, `:8080` is already closed
-  while it runs, and the lifespan logs
-  `shutting down: finishing in-flight downloads ... up to 300s` so a slow stop does not read
-  as a hang.
+- **Shutdown drains in-flight downloads for up to 300 s.** `:8080` closes first, the Go
+  scheduler drain runs after it, and wrapper/adapter child processes are stopped only after
+  that drain. A slow stop is expected when a rip is in flight; `stop_grace_period: 330s` is
+  what keeps Docker from SIGKILLing it ten seconds in.
 - **The queue page is a window, not the queue.** `/queue` and the WebSocket snapshot carry
   the oldest 500 active rows (the ones the queue runs next) plus the recent terminal page.
   A 36k queue used to be rendered and streamed whole -- minutes of HTML and a frozen tab. The

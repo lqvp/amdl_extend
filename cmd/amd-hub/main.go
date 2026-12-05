@@ -38,6 +38,10 @@ func run() int {
 		logger.Error("configuration error", "error", err)
 		return 1
 	}
+	if err := config.ValidateDownloadRoot(settings.VendorConfig, settings.LibraryRoots); err != nil {
+		logger.Error("vendor download path error", "error", err)
+		return 1
+	}
 
 	store, err := jobs.Open(settings.DBPath)
 	if err != nil {
