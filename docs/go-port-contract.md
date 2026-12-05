@@ -528,7 +528,7 @@ frontend自体はVite/Vue等へ丸ごと置き換えてよいが、操作面は�
 
 ### Phase 8 API/frontend
 
-- [ ] auth/session/rate limit
+- [x] auth/session/rate limit
 - [ ] endpoint contract
 - [ ] websocket contract
 - [ ] Vue frontend build/embed

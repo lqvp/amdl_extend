@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"net"
@@ -13,7 +12,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/lqvp/amdl_extend/internal/auth"
 	"github.com/lqvp/amdl_extend/internal/config"
+	"github.com/lqvp/amdl_extend/internal/web"
 )
 
 func main() {
@@ -24,9 +25,15 @@ func main() {
 		os.Exit(1)
 	}
 
+	sessions, err := auth.NewStore(settings.SessionSecret)
+	if err != nil {
+		logger.Error("session configuration error", "error", err)
+		os.Exit(1)
+	}
+
 	server := &http.Server{
 		Addr:              net.JoinHostPort(settings.Bind, strconv.Itoa(settings.Port)),
-		Handler:           newMux(),
+		Handler:           web.New(settings, sessions),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -55,13 +62,4 @@ func main() {
 			os.Exit(1)
 		}
 	}
-}
-
-func newMux() *http.ServeMux {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
-	})
-	return mux
 }

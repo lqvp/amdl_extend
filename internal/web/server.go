@@ -1,0 +1,204 @@
+package web
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/lqvp/amdl_extend/internal/auth"
+	"github.com/lqvp/amdl_extend/internal/config"
+)
+
+type Server struct {
+	settings *config.Settings
+	sessions *auth.Store
+	mux      *http.ServeMux
+}
+
+func New(settings *config.Settings, sessions *auth.Store) *Server {
+	server := &Server{settings: settings, sessions: sessions, mux: http.NewServeMux()}
+	server.routes()
+	return server
+}
+
+func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+	writer.Header().Set("X-Content-Type-Options", "nosniff")
+	writer.Header().Set("X-Frame-Options", "DENY")
+	writer.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+	writer.Header().Set("Referrer-Policy", "no-referrer")
+	server.mux.ServeHTTP(writer, request)
+}
+
+func (server *Server) routes() {
+	server.mux.HandleFunc("GET /api/health", func(writer http.ResponseWriter, request *http.Request) {
+		writeJSON(writer, http.StatusOK, map[string]any{"status": "ok"})
+	})
+	server.mux.HandleFunc("POST /api/auth/login", server.loginAPI)
+	server.mux.HandleFunc("POST /api/auth/logout", server.logoutAPI)
+	server.mux.HandleFunc("GET /api/auth/session", server.sessionAPI)
+	server.mux.HandleFunc("GET /login", server.loginPage)
+	server.mux.HandleFunc("POST /login", server.loginForm)
+	server.mux.HandleFunc("POST /logout", server.logoutForm)
+	server.mux.HandleFunc("GET /{$}", server.queuePage)
+	server.mux.HandleFunc("GET /queue", server.queuePage)
+	server.mux.HandleFunc("GET /static/app.css", server.staticCSS)
+	server.mux.HandleFunc("GET /static/app.js", server.staticJS)
+	server.mux.HandleFunc("GET /static/", server.requireAuth(http.NotFoundHandler()))
+}
+
+func writeJSON(writer http.ResponseWriter, status int, value any) {
+	writer.Header().Set("Content-Type", "application/json")
+	writer.WriteHeader(status)
+	_ = json.NewEncoder(writer).Encode(value)
+}
+
+func writeError(writer http.ResponseWriter, status int, detail string, extra map[string]any) {
+	body := map[string]any{"detail": detail}
+	for key, value := range extra {
+		body[key] = value
+	}
+	writeJSON(writer, status, body)
+}
+
+func (server *Server) requireAuth(next http.Handler) http.HandlerFunc {
+	return func(writer http.ResponseWriter, request *http.Request) {
+		if !server.sessions.Authenticated(request) {
+			writeError(writer, http.StatusUnauthorized, "Not authenticated", nil)
+			return
+		}
+		next.ServeHTTP(writer, request)
+	}
+}
+
+func (server *Server) loginCredentials(request *http.Request) string {
+	contentType := request.Header.Get("Content-Type")
+	if strings.HasPrefix(contentType, "application/json") {
+		var body struct {
+			Password string `json:"password"`
+		}
+		if err := json.NewDecoder(request.Body).Decode(&body); err == nil {
+			return body.Password
+		}
+		return ""
+	}
+	if err := request.ParseForm(); err != nil {
+		return ""
+	}
+	return request.Form.Get("password")
+}
+
+func (server *Server) checkLogin(request *http.Request) error {
+	if err := server.sessions.CheckRateLimit(auth.ClientAddress(request), time.Now()); err != nil {
+		return err
+	}
+	if !auth.VerifyPassword(server.loginCredentials(request), server.settings.Password) {
+		return errWrongPassword
+	}
+	server.sessions.Forget(auth.ClientAddress(request))
+	return nil
+}
+
+var errWrongPassword = fmt.Errorf("wrong password")
+
+func (server *Server) issueCookie(writer http.ResponseWriter, request *http.Request) {
+	http.SetCookie(writer, auth.Cookie(server.sessions.Issue(), auth.IsTLS(request)))
+}
+
+func (server *Server) loginAPI(writer http.ResponseWriter, request *http.Request) {
+	err := server.checkLogin(request)
+	if err == nil {
+		server.issueCookie(writer, request)
+		writeJSON(writer, http.StatusOK, map[string]any{"authenticated": true})
+		return
+	}
+	var limited auth.RateLimited
+	if errors.As(err, &limited) {
+		retry := auth.RetryAfterSeconds(err)
+		writer.Header().Set("Retry-After", fmt.Sprint(retry))
+		writeError(writer, http.StatusTooManyRequests, err.Error(), map[string]any{"retry_after": retry})
+		return
+	}
+	writeError(writer, http.StatusUnauthorized, auth.LoginFailed, nil)
+}
+
+func (server *Server) logoutAPI(writer http.ResponseWriter, request *http.Request) {
+	if !server.sessions.Authenticated(request) {
+		writeError(writer, http.StatusUnauthorized, "Not authenticated", nil)
+		return
+	}
+	server.sessions.Retire()
+	http.SetCookie(writer, auth.ExpiredCookie())
+	writeJSON(writer, http.StatusOK, map[string]any{"authenticated": false})
+}
+
+func (server *Server) sessionAPI(writer http.ResponseWriter, request *http.Request) {
+	if !server.sessions.Authenticated(request) {
+		writeError(writer, http.StatusUnauthorized, "Not authenticated", nil)
+		return
+	}
+	writeJSON(writer, http.StatusOK, map[string]any{"authenticated": true})
+}
+
+func page(title, body string) string {
+	return "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>" + html.EscapeString(title) + "</title><link rel=\"stylesheet\" href=\"/static/app.css\"></head><body>" + body + "</body></html>"
+}
+
+func (server *Server) loginPage(writer http.ResponseWriter, request *http.Request) {
+	errorHTML := ""
+	if request.URL.Query().Get("error") != "" {
+		errorHTML = `<p class="error">` + html.EscapeString(auth.LoginFailed) + `</p>`
+	}
+	if retry := auth.ParseRetryQuery(request.URL.Query().Get("retry")); retry != "" {
+		errorHTML = `<p class="error">Too many login attempts; try again in ` + html.EscapeString(retry) + `s</p>`
+	}
+	writer.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprint(writer, page("amdl hub", `<main class="login"><h1>amdl hub</h1>`+errorHTML+`<form method="post" action="/login"><input name="password" type="password" autocomplete="current-password" autofocus required><button type="submit">Log in</button></form></main>`))
+}
+
+func (server *Server) loginForm(writer http.ResponseWriter, request *http.Request) {
+	err := server.checkLogin(request)
+	if err == nil {
+		server.issueCookie(writer, request)
+		http.Redirect(writer, request, "/", http.StatusSeeOther)
+		return
+	}
+	var limited auth.RateLimited
+	if errors.As(err, &limited) {
+		http.Redirect(writer, request, "/login?retry="+fmt.Sprint(auth.RetryAfterSeconds(err)), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(writer, request, "/login?error=1", http.StatusSeeOther)
+}
+
+func (server *Server) logoutForm(writer http.ResponseWriter, request *http.Request) {
+	if server.sessions.Authenticated(request) {
+		server.sessions.Retire()
+	}
+	http.SetCookie(writer, auth.ExpiredCookie())
+	http.Redirect(writer, request, "/login", http.StatusSeeOther)
+}
+
+func (server *Server) queuePage(writer http.ResponseWriter, request *http.Request) {
+	if !server.sessions.Authenticated(request) {
+		http.Redirect(writer, request, "/login", http.StatusSeeOther)
+		return
+	}
+	writer.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprint(writer, page("amdl queue", `<main id="app"><h1>amdl queue</h1><p>The Go frontend is being assembled.</p></main><script src="/static/app.js" defer></script>`))
+}
+
+func (server *Server) staticCSS(writer http.ResponseWriter, request *http.Request) {
+	writer.Header().Set("Content-Type", "text/css; charset=utf-8")
+	writer.Header().Set("Cache-Control", "no-cache")
+	fmt.Fprint(writer, `body{margin:0;font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0}.login{max-width:22rem;margin:20vh auto;padding:2rem;background:#1e293b;border-radius:1rem}input,button{font:inherit;padding:.7rem;border-radius:.5rem;border:1px solid #64748b}input{width:100%;box-sizing:border-box;margin-bottom:1rem}button{width:100%;background:#38bdf8;border:0;color:#082f49;font-weight:700}.error{color:#fca5a5}main{padding:2rem}`)
+}
+
+func (server *Server) staticJS(writer http.ResponseWriter, request *http.Request) {
+	writer.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	writer.Header().Set("Cache-Control", "no-cache")
+	fmt.Fprint(writer, `// Placeholder while the Vue frontend port is assembled.`)
+}

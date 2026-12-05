@@ -5,12 +5,21 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/lqvp/amdl_extend/internal/auth"
+	"github.com/lqvp/amdl_extend/internal/config"
+	"github.com/lqvp/amdl_extend/internal/web"
 )
 
 func TestHealthEndpoint(t *testing.T) {
+	settings := &config.Settings{Password: "password", SessionSecret: []byte("01234567890123456789012345678901")}
+	sessions, err := auth.NewStore(settings.SessionSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/api/health", nil)
-	newMux().ServeHTTP(recorder, request)
+	web.New(settings, sessions).ServeHTTP(recorder, request)
 
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d", recorder.Code)
