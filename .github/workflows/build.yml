@@ -33,6 +33,7 @@ on:
       - hub/pyproject.toml
       - hub/uv.lock
       - hub/hub/**
+      - hub/vendor_adapter/**
       - hub/deploy/build_gate.py
       - .github/workflows/build.yml
   push:
@@ -57,6 +58,7 @@ on:
       - hub/pyproject.toml
       - hub/uv.lock
       - hub/hub/**
+      - hub/vendor_adapter/**
       - hub/deploy/build_gate.py
       - .github/workflows/build.yml
   workflow_dispatch:
