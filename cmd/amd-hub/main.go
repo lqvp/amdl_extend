@@ -78,8 +78,10 @@ func run() int {
 		_ = wrapperPool.Stop(ctx)
 	}()
 	if err := wrapperPool.Start(context.Background()); err != nil {
-		logger.Error("wrapper did not start", "error", err)
-		return 1
+		// A fresh install has no Apple account, and the queue page is how that gets fixed.
+		// Match the Python hub: record the start failure and keep serving rather than
+		// making the whole hub unreachable before login can happen.
+		publishLog(fmt.Sprintf("the wrapper did not start: %v", err))
 	}
 
 	var routerServer *http.Server
