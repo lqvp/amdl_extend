@@ -240,7 +240,8 @@ func run() int {
 		Addr: net.JoinHostPort(settings.Bind, strconv.Itoa(settings.Port)),
 		Handler: web.New(settings, sessions, store, web.Dependencies{
 			Catalog: adapterClient, DefaultLanguage: defaultLanguage,
-			RememberLeaves: jobScheduler.RememberLeaves, SetPaused: jobScheduler.SetPaused,
+			RememberLeaves: jobScheduler.RememberLeaves, SetPaused: jobScheduler.SetPaused, PublishJob: publishJob,
+			Events: broker, RecentLog: recentLog,
 			PublishBatch: func(url string, created, deduplicated []int64) {
 				_ = broker.Publish("jobs", map[string]any{"kind": "batch", "url": url, "created": created, "deduplicated": deduplicated})
 			},

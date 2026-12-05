@@ -42,12 +42,12 @@ func TestSubscribeReplaysBacklogThenLive(t *testing.T) {
 
 func TestInitialIsPerSubscriberAndNotBroadcast(t *testing.T) {
 	broker := NewBroker(0)
-	first, err := broker.Subscribe("jobs", false, func() any { return map[string]string{"kind": "snapshot"} })
+	first, err := broker.Subscribe("jobs", false, func() (any, error) { return map[string]string{"kind": "snapshot"}, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer first.Close()
-	second, err := broker.Subscribe("jobs", false, func() any { return map[string]string{"kind": "snapshot"} })
+	second, err := broker.Subscribe("jobs", false, func() (any, error) { return map[string]string{"kind": "snapshot"}, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestInitialIsPerSubscriberAndNotBroadcast(t *testing.T) {
 
 func TestInitialRequiresNoReplay(t *testing.T) {
 	broker := NewBroker(0)
-	if _, err := broker.Subscribe("jobs", true, func() any { return map[string]string{} }); err == nil {
+	if _, err := broker.Subscribe("jobs", true, func() (any, error) { return map[string]string{}, nil }); err == nil {
 		t.Fatal("initial with replay accepted")
 	}
 }

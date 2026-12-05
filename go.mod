@@ -3,6 +3,7 @@ module github.com/lqvp/amdl_extend
 go 1.24.0
 
 require (
+	github.com/coder/websocket v1.8.15
 	golang.org/x/text v0.24.0
 	modernc.org/sqlite v1.45.0
 )
