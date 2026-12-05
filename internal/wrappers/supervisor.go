@@ -785,7 +785,11 @@ func (s *Supervisor) waitReady(ctx context.Context) error {
 		if err := s.raiseIfDead(); err != nil {
 			return err
 		}
-		if fatal := s.FatalKind(); fatal != "" {
+		s.mu.Lock()
+		failure := s.failure
+		service := s.service
+		s.mu.Unlock()
+		if failure != nil && service != nil && !failure.At.Before(service.spawnedAt) {
 			return FatalWrapperState{SupervisorError{s.FailureDetail()}}
 		}
 		result, err := s.probeStatus(ctx, s.BoundPort())
@@ -1042,6 +1046,12 @@ func (s *Supervisor) checkTwoFA(c *child, text string) {
 	}
 }
 
+func (s *Supervisor) isServiceChild(c *child) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return c != nil && c == s.service
+}
+
 func (s *Supervisor) checkFatal(c *child, text string) {
 	for _, dialog := range FatalDialogs {
 		if strings.Contains(text, dialog.Text) {
@@ -1104,6 +1114,7 @@ func (s *Supervisor) probeStatus(ctx context.Context, port int) (probe, error) {
 		return probe{answered: true, detail: err.Error()}, err
 	}
 	var envelope struct {
+		Code float64        `json:"code"`
 		Data map[string]any `json:"data"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
@@ -1112,10 +1123,15 @@ func (s *Supervisor) probeStatus(ctx context.Context, port int) (probe, error) {
 	if envelope.Data == nil {
 		return probe{answered: true, detail: "status envelope has no data object"}, nil
 	}
+	if envelope.Code != 0 {
+		return probe{answered: true, detail: fmt.Sprintf("status envelope reports code %.0f", envelope.Code)}, nil
+	}
 	return probe{answered: true, usable: true, data: envelope.Data, detail: "ok"}, nil
 }
 
 func (s *Supervisor) shutdownService() {
+	s.spawnMu.Lock()
+	defer s.spawnMu.Unlock()
 	s.mu.Lock()
 	service := s.service
 	s.service = nil
