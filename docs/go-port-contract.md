@@ -484,16 +484,16 @@ frontend自体はVite/Vue等へ丸ごと置き換えてよいが、操作面は�
 - [x] scan_roots golden tests
 - [x] dedup golden tests
 - [x] config loader validation
-- [ ] event broker/backlog semantics
+- [x] event broker/backlog semantics
 
 ### Phase 4 JobStore
 
-- [ ] schema DDL/index/pragmas互換
-- [ ] existing DB open/migration
-- [ ] create/dedupe/fold
-- [ ] atomic concurrent claim
-- [ ] transition guard
-- [ ] queue/history/window/stats/export
+- [x] schema DDL/index/pragmas互換
+- [x] existing DB open/migration
+- [x] create/dedupe/fold
+- [x] atomic concurrent claim
+- [x] transition guard
+- [x] queue/history/window/stats/export
 
 ### Phase 5 wrapper
 
