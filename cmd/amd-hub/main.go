@@ -21,24 +21,28 @@ import (
 )
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	settings, err := config.Load()
 	if err != nil {
 		logger.Error("configuration error", "error", err)
-		os.Exit(1)
+		return 1
 	}
 
 	store, err := jobs.Open(settings.DBPath)
 	if err != nil {
 		logger.Error("job store error", "error", err)
-		os.Exit(1)
+		return 1
 	}
 	defer store.Close()
 
 	sessions, err := auth.NewStore(settings.SessionSecret)
 	if err != nil {
 		logger.Error("session configuration error", "error", err)
-		os.Exit(1)
+		return 1
 	}
 
 	vendorAdapter, err := adapter.New(adapter.Options{
@@ -50,11 +54,11 @@ func main() {
 	})
 	if err != nil {
 		logger.Error("vendor adapter configuration error", "error", err)
-		os.Exit(1)
+		return 1
 	}
 	if err := vendorAdapter.Start(context.Background()); err != nil {
 		logger.Error("vendor adapter did not start", "error", err)
-		os.Exit(1)
+		return 1
 	}
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
@@ -108,12 +112,13 @@ func main() {
 		defer cancel()
 		if err := server.Shutdown(ctx); err != nil {
 			logger.Error("shutdown error", "error", err)
-			os.Exit(1)
+			return 1
 		}
 	case err := <-errorsCh:
 		if !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("server error", "error", err)
-			os.Exit(1)
+			return 1
 		}
 	}
+	return 0
 }
