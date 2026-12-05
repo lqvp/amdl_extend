@@ -177,8 +177,8 @@ func (server *Server) loginForm(writer http.ResponseWriter, request *http.Reques
 func (server *Server) logoutForm(writer http.ResponseWriter, request *http.Request) {
 	if server.sessions.Authenticated(request) {
 		server.sessions.Retire()
+		http.SetCookie(writer, auth.ExpiredCookie())
 	}
-	http.SetCookie(writer, auth.ExpiredCookie())
 	http.Redirect(writer, request, "/login", http.StatusSeeOther)
 }
 

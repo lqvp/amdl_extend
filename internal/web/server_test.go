@@ -123,6 +123,18 @@ func TestPagesRedirectsAndSecurityHeaders(t *testing.T) {
 	}
 }
 
+func TestAnonymousLogoutDoesNotDeleteCookie(t *testing.T) {
+	server := newTestServer(t)
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, httptest.NewRequest("POST", "/logout", nil))
+	if recorder.Code != http.StatusSeeOther {
+		t.Fatalf("status=%d", recorder.Code)
+	}
+	if len(recorder.Result().Cookies()) != 0 {
+		t.Fatalf("forced logout cookies=%#v", recorder.Result().Cookies())
+	}
+}
+
 func TestStaticAssetsArePublicAndNoCache(t *testing.T) {
 	server := newTestServer(t)
 	for _, path := range []string{"/static/app.css", "/static/app.js"} {
