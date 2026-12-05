@@ -56,6 +56,12 @@ func (state *WrapperRuntimeState) popChallenge(lane int) {
 	state.mu.Unlock()
 }
 
+func (state *WrapperRuntimeState) clearChallenges() {
+	state.mu.Lock()
+	state.pending2FA = map[int]wrappers.LoginChallenge{}
+	state.mu.Unlock()
+}
+
 func (state *WrapperRuntimeState) pendingLanes() []int {
 	state.mu.Lock()
 	defer state.mu.Unlock()
@@ -87,6 +93,7 @@ func observePool(ctx context.Context, pool *wrappers.Pool) wrappers.Readiness {
 		return wrappers.Readiness{Kind: "down", Detail: "no wrapper lane is configured"}
 	}
 	best := verdicts[0]
+	priority := map[string]int{"down": 0, "unreachable": 1, "no-account": 2, "fatal": 3, "serving": 4}
 	regionsSeen := map[string]bool{}
 	regions := []string{}
 	for _, verdict := range verdicts {
@@ -96,11 +103,7 @@ func observePool(ctx context.Context, pool *wrappers.Pool) wrappers.Readiness {
 				regions = append(regions, region)
 			}
 		}
-		if verdict.Kind == "serving" {
-			best = verdict
-		} else if best.Kind != "serving" && verdict.Kind == "fatal" {
-			best = verdict
-		} else if best.Kind != "serving" && best.Kind != "fatal" && verdict.Kind == "no-account" {
+		if priority[verdict.Kind] > priority[best.Kind] {
 			best = verdict
 		}
 	}
@@ -198,7 +201,10 @@ func (server *Server) noSuchLane(writer http.ResponseWriter, pool *wrappers.Pool
 }
 
 func laneIndex(request *http.Request) int {
-	index, _ := strconv.Atoi(request.PathValue("index"))
+	index, err := strconv.Atoi(request.PathValue("index"))
+	if err != nil {
+		return -1
+	}
 	return index
 }
 
@@ -230,6 +236,7 @@ func (server *Server) wrapperStop(writer http.ResponseWriter, request *http.Requ
 	if pool == nil {
 		return
 	}
+	server.deps.WrapperState.clearChallenges()
 	_ = pool.Stop(request.Context())
 	server.deps.WrapperState.SetStartupError("")
 	writeJSON(writer, 200, server.poolPayload(request.Context(), pool))
@@ -398,6 +405,7 @@ func (server *Server) laneLifecycle(writer http.ResponseWriter, request *http.Re
 		return
 	}
 	if action == "stop" || action == "restart" {
+		server.deps.WrapperState.popChallenge(index)
 		_ = lane.Stop(request.Context())
 	}
 	if action != "stop" {
