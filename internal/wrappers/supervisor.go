@@ -588,7 +588,13 @@ func (s *Supervisor) Submit2FA(challengeID, code string) error {
 		return err
 	}
 	s.emit(fmt.Sprintf("2FA code written to %s; the wrapper picks it up and removes the file", path))
-	return nil
+	select {
+	case <-loginChild.done:
+		<-loginChild.scannerDone
+		return nil
+	case <-time.After(ChildTwoFAWindow + 5*time.Second):
+		return SupervisorError{"the wrapper did not finish the 2FA login inside its own 60s window; log in again for a new code"}
+	}
 }
 
 func (s *Supervisor) twoFAFile() (string, error) {
