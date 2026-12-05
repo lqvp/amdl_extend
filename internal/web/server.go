@@ -2,7 +2,7 @@ package web
 
 import (
 	"context"
-	_ "embed"
+	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,7 +61,7 @@ func New(settings *config.Settings, sessions *auth.Store, store *jobs.Store, dep
 func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	writer.Header().Set("X-Content-Type-Options", "nosniff")
 	writer.Header().Set("X-Frame-Options", "DENY")
-	writer.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+	writer.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 	writer.Header().Set("Referrer-Policy", "no-referrer")
 	server.mux.ServeHTTP(writer, request)
 }
@@ -114,6 +114,7 @@ func (server *Server) routes() {
 	server.mux.HandleFunc("GET /wrapper", server.queuePage)
 	server.mux.HandleFunc("GET /static/app.css", server.staticCSS)
 	server.mux.HandleFunc("GET /static/app.js", server.staticJS)
+	server.mux.HandleFunc("GET /static/fonts/{name}", server.staticFont)
 	server.mux.HandleFunc("GET /static/", server.requireAuth(http.NotFoundHandler()))
 }
 
@@ -218,7 +219,7 @@ func (server *Server) sessionAPI(writer http.ResponseWriter, request *http.Reque
 }
 
 func page(title, body string) string {
-	return "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>" + html.EscapeString(title) + "</title><link rel=\"preconnect\" href=\"https://fonts.googleapis.com\"><link rel=\"preconnect\" href=\"https://fonts.gstatic.com\" crossorigin><link href=\"https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&family=Jost:wght@500;700&family=Fira+Code:wght@400&display=swap\" rel=\"stylesheet\"><link rel=\"stylesheet\" href=\"/static/app.css\"></head><body>" + body + "</body></html>"
+	return "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>" + html.EscapeString(title) + "</title><link rel=\"stylesheet\" href=\"/static/app.css\"></head><body>" + body + "</body></html>"
 }
 
 func (server *Server) loginPage(writer http.ResponseWriter, request *http.Request) {
@@ -271,6 +272,9 @@ var embeddedCSS string
 //go:embed static/app.js
 var embeddedJS string
 
+//go:embed static/fonts
+var embeddedFonts embed.FS
+
 func (server *Server) staticCSS(writer http.ResponseWriter, request *http.Request) {
 	writer.Header().Set("Content-Type", "text/css; charset=utf-8")
 	writer.Header().Set("Cache-Control", "no-cache")
@@ -281,4 +285,20 @@ func (server *Server) staticJS(writer http.ResponseWriter, request *http.Request
 	writer.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 	writer.Header().Set("Cache-Control", "no-cache")
 	fmt.Fprint(writer, embeddedJS)
+}
+
+func (server *Server) staticFont(writer http.ResponseWriter, request *http.Request) {
+	name := request.PathValue("name")
+	if name == "" || strings.Contains(name, "/") || strings.Contains(name, "..") {
+		http.NotFound(writer, request)
+		return
+	}
+	data, err := embeddedFonts.ReadFile("static/fonts/" + name)
+	if err != nil {
+		http.NotFound(writer, request)
+		return
+	}
+	writer.Header().Set("Content-Type", "font/woff2")
+	writer.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	_, _ = writer.Write(data)
 }
