@@ -496,11 +496,7 @@ func (scheduler *Scheduler) execute(ctx context.Context, job jobs.Job) error {
 	if readiness.Kind != "serving" {
 		return scheduler.park(job, fmt.Errorf("wrapper cannot serve"), readiness)
 	}
-	request := vendorclient.RipRequest{
-		AdamID: leaf.AdamID, Title: leaf.Title, AlbumName: leaf.AlbumName, ArtistName: leaf.ArtistName,
-		Codec: leaf.Codec, Language: leaf.Language, URL: leaf.URL, Storefront: leaf.Storefront,
-		IsMusicVideo: leaf.IsMusicVideo, DurationMS: leaf.DurationMS, Force: job.Force,
-	}
+	request := vendorclient.RipRequestForLeaf(*leaf, job.Force)
 	ripID, err := scheduler.ripper.StartRip(ctx, request)
 	if err != nil {
 		return scheduler.handleFailure(ctx, job, err)
