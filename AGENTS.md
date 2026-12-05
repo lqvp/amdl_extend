@@ -136,7 +136,7 @@ copy that the build ignores, so an edit made there cannot reach the image and
 cp .env.example .env && $EDITOR .env        # AMD_PASSWORD is required
 docker compose up -d --build
 docker compose logs -f amd-hub
-cd hub && uv run pytest -v                   # ~880 tests; `--collect-only -q` counts
+cd hub && uv run pytest -v                   # adapter seam + deployment contract tests
 ```
 
 ### Verifying changes
@@ -159,21 +159,7 @@ cd hub && uv run pytest -v                   # ~880 tests; `--collect-only -q` c
   suite grows).
 - Any `docker compose` subcommand on a fresh checkout fails on the `:?` guards by
   design — compose interpolates the whole file before anything else. Copy `.env` first.
-- `hub/deploy/` holds the deployment's probes: `build_gate.py` runs as the image's
-  last build step; `acceptance_check.py` checks library claims against the real
-  mounted tree (copy it in with `docker compose cp`, not `docker cp`);
-  `mutation_check.py` mutates Dockerfile/compose/.dockerignore to prove each
-  invariant can actually fail — run it after changing any deployment assertion. It rewrites
-  tracked files in place and so refuses to start on a dirty tree: commit or stash first, or
-  run it in a throwaway copy. `--check-patterns` is the 5-second half — it reports which
-  mutations no longer match anything (a *stale* pattern is a broken check, not a caught
-  mutation, and it is reported as its own category rather than as a survivor) without
-  running pytest; start there after touching `scheduler.py`, `api/library.py`,
-  `library.html`, `Dockerfile`, `compose.yaml` or `.dockerignore`, since those are what the
-  patterns point at;
-  `oversubscribe_check.py` re-runs a timing-sensitive test under 2× CPU (one
-  supervisor test passed 25/25 isolated and failed 20/20 oversubscribed, so a lone
-  pass on those is not evidence).
+- `hub/deploy/build_gate.py` runs as the image's last build step and asserts the finished image layout.
 - ruff is configured in `hub/pyproject.toml` (`F821` is the rule that matters —
   an undefined-name `NameError` shipped once because a "ruff clean" didn't cover
   `ripper_host.py`; `E501` is deliberately off). It **is** a CI gate:
@@ -237,8 +223,8 @@ cd hub && uv run pytest -v                   # ~880 tests; `--collect-only -q` c
 ### Wrapper lanes
 
 `AMD_WRAPPER_LANES` (default 1) runs that many `wrapper-lite-rootless` processes; each is a
-separate Apple device, which is the only parallelism Apple allows. `hub/hub/wrapper_pool.py`
-holds the why-and-how at length; the invariants are:
+separate Apple device, which is the only parallelism Apple allows. `internal/wrappers`
+holds the Go implementation; the invariants are:
 
 - **A lane is not a device without `--device-info`.** `lite` derives the Android ID that
   identifies the device from a hash of the **account username**, and caches it in
@@ -251,7 +237,7 @@ holds the why-and-how at length; the invariants are:
   login child writes the account-hash ID over `ANDROID_ID` and the lane silently reverts to the
   shared identity.
 - **Ports are exclusive and the client's port belongs to the router.** With lanes, the client's
-  baked `[instance] url` (12340) names a router (`hub/hub/wrapper_router.py`); lanes listen on
+  baked `[instance] url` (12340) names a router (`internal/wrappers`); lanes listen on
   `12340+i`. Two `lite`s on one port do **not** fail — they `SO_REUSEPORT`-share it and answer
   each other's requests.
 - **One lane per track, not one lane per request.** `/m3u8`, `/key` and `/lyrics` for a track
@@ -286,7 +272,7 @@ holds the why-and-how at length; the invariants are:
 
 Three vocabularies, deliberately unequal: the supervisor's observation (`serving`,
 `no-account`, `down`, `unreachable`, `fatal`), the API's `reason` key, and the park message a
-waiting row carries (`PARK_MESSAGES` in `hub/hub/scheduler.py`).
+waiting row carries (`internal/scheduler`).
 
 - **`device-limit` / `account-disabled` are Apple-side.** No restart or login in this hub fixes
   them; the page names the runbook (Manage Devices, or appleid.apple.com). The cause is
@@ -335,8 +321,8 @@ start naming the variable rather than an empty library.
 `hub/hub/ripper_host.py` is the only module allowed to reach the vendor tree.
 `tests/test_ripper_host.py` walks the AST of `hub/hub/` and `hub/deploy/`,
 failing on any `import src.*`, on `importlib`/`runpy`, on `__import__`, and on
-any reference to `sys.path`. One exemption: `hub/hub/vendor.py`, a deliberate
-pass-through to a single `AppleMusicURL.parse_url`.
+any reference to `sys.path`. `ripper_host.py` is the only exempt file because it
+owns the vendor boot and its one controlled `sys.path` insert.
 
 ## Environment facts
 

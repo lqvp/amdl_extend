@@ -9,12 +9,10 @@ that crash-loops a correct boot. None of them fail a build or a test, and all of
 one keystroke away from being wrong.
 
 **What they are not.** They do not build the image, start a container or assert that the
-wrapper comes up. That is `hub/deploy/acceptance_check.py` plus a `docker compose up`, and
-a test that shells out to a daemon is a test that is skipped on the machine where somebody
-needs it most. So the split is: these hold the *static* contract, and the acceptance run
-holds the dynamic one. The one thing these do reach outside this repository is
-`Dockerfile`/`compose.yaml`/`hub/deploy/*.py` -- all of them committed, all of them
-reviewed in the same diff as the code that would break them.
+wrapper comes up. A test that shells out to a daemon is a test that is skipped on the
+machine where somebody needs it most, so these hold the static contract instead. The one
+thing they reach outside this repository is `Dockerfile`/`compose.yaml`/`hub/deploy/*.py` --
+all committed, all reviewed in the same diff as the code that would break them.
 
 **The derivations are imported, not transcribed.** The vendor-root rule is
 `parents[2]`, the environment names are whatever `load_settings` reads, and the
@@ -51,7 +49,6 @@ COMPOSE = REPO_ROOT / "compose.yaml"
 ENV_EXAMPLE = REPO_ROOT / ".env.example"
 DOCKERIGNORE = REPO_ROOT / ".dockerignore"
 BUILD_GATE = REPO_ROOT / "hub" / "deploy" / "build_gate.py"
-ACCEPTANCE = REPO_ROOT / "hub" / "deploy" / "acceptance_check.py"
 # The workflow that publishes the image. Named as a path rather than assembled inside a
 # test because it is read as plain text, not parsed: what is being asserted is which
 # words appear in it, and a YAML parse of somebody else's schema would only add a second
@@ -384,7 +381,7 @@ def test_the_exclusion_helper_answers_for_a_nested_path_and_says_so():
     # The negation is for the example file.
     assert not _excluded_from_context(".env.example")
     # And the tree still has to be in the context, or there is no image to ship.
-    assert not _excluded_from_context("hub/hub/app.py")
+    assert not _excluded_from_context("hub/hub/ripper_host.py")
 
 
 def test_the_deep_exclusions_are_written_with_a_leading_globstar():
@@ -448,12 +445,12 @@ def test_pythonpath_is_the_directory_that_contains_the_package():
     `import hub` needs a sys.path entry that holds `hub/__init__.py`. The package is COPYed to
     `/app/hub/hub`, so that entry is `/app/hub`. `/app` holds `hub/` too, but as a plain
     directory with no `__init__.py`, so it can only ever contribute a **namespace** package
-    whose `hub.app` does not resolve -- and, in the two-portion case, whose `__path__` holds
+    whose `hub.ripper_host` does not resolve -- and, in the two-portion case, whose `__path__` holds
     the same directory twice.
 
     **What this deliberately does not claim.** The first version of this test asserted that
     `PYTHONPATH=/app` "makes the container die at `CMD`", and that is false for this image.
-    Measured inside it, `import hub.app`:
+    Measured inside it, `import hub.ripper_host`:
 
         PYTHONPATH   CWD         hub.__path__             result
         /app/hub     /app/hub    ['/app/hub/hub']         regular
@@ -638,43 +635,10 @@ def test_runtime_write_root_validation_replaces_the_documented_todo():
         assert "so /library comes first" not in body
 
 
-def test_vendor_download_root_uses_only_the_static_format_prefix():
-    from hub.app import download_root_from_format
-
-    assert download_root_from_format("/library/{artist}/{album}") == Path("/library")
-    assert download_root_from_format("/library/music") == Path("/library/music")
-    with pytest.raises(ValueError, match="absolute"):
-        download_root_from_format("library/{artist}/{album}")
-    with pytest.raises(ValueError, match="contain"):
-        download_root_from_format("/library/{artist}/../outside")
 
 
-def test_vendor_download_root_must_be_inside_one_scan_root(tmp_path):
-    from hub.app import validate_download_root
-
-    config = tmp_path / "config.toml"
-    config.write_text('[download]\ndirPathFormat = "/library/{artist}/{album}"\n', encoding="utf-8")
-    validate_download_root(config, (Path("/archive"), Path("/library")))
-
-    config.write_text('[download]\ndirPathFormat = "/elsewhere/{artist}/{album}"\n', encoding="utf-8")
-    with pytest.raises(RuntimeError) as error:
-        validate_download_root(config, (Path("/library"),))
-    assert "/elsewhere/{artist}/{album}" in str(error.value)
-    assert "/library" in str(error.value)
 
 
-def test_vendor_download_root_comparison_does_not_resolve_symlinks(tmp_path):
-    from hub.app import validate_download_root
-
-    real = tmp_path / "real"
-    (real / "music").mkdir(parents=True)
-    alias = tmp_path / "alias"
-    alias.symlink_to(real, target_is_directory=True)
-    config = tmp_path / "config.toml"
-    value = f"{alias}/music/{{album}}"
-    config.write_text(f'[download]\ndirPathFormat = "{value}"\n', encoding="utf-8")
-    with pytest.raises(RuntimeError, match="alias"):
-        validate_download_root(config, (real / "music",))
 
 
 def test_the_operator_is_told_a_separate_drive_is_not_required():
@@ -711,48 +675,9 @@ def test_the_operator_is_told_a_separate_drive_is_not_required():
 # Environment names
 # --------------------------------------------------------------------------- #
 def _names_load_settings_reads() -> set[str]:
-    """The `AMD_*` names `load_settings` actually reads, from the source.
-
-    Parsed out of `config.py` rather than listed, so a new setting cannot be added without
-    this noticing and cannot be misspelled without this noticing. The helper calls are the
-    only ways a value is read; anything else in the function is a constant.
-    """
-    source = (REPO_ROOT / "hub" / "hub" / "config.py").read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    names: set[str] = set()
-    # `_required_paths` is here because AMD_LIBRARY_ROOTS is read through it and has no
-    # default, which is the whole point of the helper. Leaving it out would make the
-    # deployment look like it sets a variable `load_settings` never reads -- which is
-    # exactly the misspelling this reader exists to catch, aimed the other way.
-    helpers = {"_text", "_port", "_paths", "_required_paths", "_scope", "_flag", "_m3u8_count"}
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        if isinstance(func, ast.Name) and func.id in helpers:
-            # The helpers take the environment mapping first and the variable name second,
-            # but the mapping is bound to `source` in `load_settings` and to `env` in the
-            # default-parameter tests -- so it is matched by position and type, not by
-            # identifier. Matching the identifier found exactly one of the eleven names,
-            # and the test passed for a whole task on the strength of it.
-            if len(node.args) >= 2 and isinstance(node.args[0], ast.Name):
-                second = node.args[1]
-                if isinstance(second, ast.Constant) and isinstance(second.value, str):
-                    names.add(second.value)
-        elif isinstance(func, ast.Attribute) and func.attr in ("get", "pop"):
-            # AMD_PASSWORD and AMD_SESSION_SECRET are read with a bare `.get` rather than
-            # through a helper, so a reader that only understood the helpers would miss
-            # them -- and would then report the deployment for setting one.
-            if (
-                node.args
-                and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)
-                and node.args[0].value.startswith("AMD_")
-            ):
-                names.add(node.args[0].value)
+    """The `AMD_*` names the Go configuration loader reads, from source."""
     go_source = (REPO_ROOT / "internal" / "config" / "config.go").read_text(encoding="utf-8")
-    names.update(re.findall(r'"((?:AMD)_[A-Z0-9_]+)"', go_source))
-    return names
+    return set(re.findall(r'"((?:AMD)_[A-Z0-9_]+)"', go_source))
 
 
 # The `AMD_` names the *deployment* consumes rather than the application. Each is here
@@ -970,8 +895,7 @@ def test_no_apple_credentials_are_baked_into_the_image_or_the_compose_file():
     `docker history` would show it, so the image and the compose file have to be clean.
 
     `AMD_PASSWORD` is the hub's own password and belongs in `.env`, which is gitignored and
-    excluded from the context. The one `AMD_PASSWORD` the Dockerfile may set is the build
-    gate's throwaway, which is asserted here rather than trusted.
+    excluded from the context. The Dockerfile must not name it at all.
     """
     for compose_path in (COMPOSE,):
         raw = compose_path.read_text(encoding="utf-8")
@@ -982,19 +906,16 @@ def test_no_apple_credentials_are_baked_into_the_image_or_the_compose_file():
                     f"{compose_path.name} sets {variable} to a literal; it must come from the "
                     f"environment so no password is ever in a tracked file"
                 )
-    # The build gate is the only place the Dockerfile may name a password, and it must be
-    # obviously not one.
+    # The Dockerfile must not name a password anywhere.
     gate_lines = [
         line
         for line in _dockerfile().splitlines()
         if "AMD_PASSWORD" in line and not line.strip().startswith("#")
     ]
-    assert len(gate_lines) == 1, (
-        f"the Dockerfile names AMD_PASSWORD on {len(gate_lines)} non-comment lines; only the "
-        f"build gate's throwaway is allowed and it must be visibly a throwaway"
+    assert not gate_lines, (
+        f"the Dockerfile names AMD_PASSWORD on {len(gate_lines)} non-comment lines; the "
+        f"password belongs only in the operator's environment"
     )
-    assert "build-time-check-only" in gate_lines[0], gate_lines[0]
-    assert "${" not in gate_lines[0] and "=" not in gate_lines[0].split("AMD_PASSWORD")[0]
 
 
 # --------------------------------------------------------------------------- #
@@ -1158,10 +1079,11 @@ def test_the_healthcheck_budget_covers_the_wrapper_startup_timeout():
     crash loop. The number is taken from the supervisor's own default rather than written
     here, because the two have to move together if either moves.
     """
-    source = (REPO_ROOT / "hub" / "hub" / "wrapper_supervisor.py").read_text(encoding="utf-8")
-    default = re.search(r"startup_timeout: float = ([\d.]+)", source)
-    assert default, "WrapperSupervisor no longer has a startup_timeout default to read"
-    budget = float(default.group(1))
+    source = (REPO_ROOT / "internal" / "wrappers" / "supervisor.go").read_text(encoding="utf-8")
+    assert "options.StartupTimeout = time.Minute" in source, (
+        "the Go wrapper supervisor no longer has the one-minute startup default this budget covers"
+    )
+    budget = 60.0
     health = _service(_compose(COMPOSE))["healthcheck"]
     start_period = int(str(health["start_period"]).rstrip("s"))
     assert start_period >= budget, (
@@ -1623,9 +1545,9 @@ def test_every_arg_a_stage_uses_is_declared_in_that_stage():
     arrives minutes in and looks like a network or a `git` problem.
 
     Every other test in this file was green the whole time, which is the point. Nothing else
-    here reads a stage's variable scope, and a Docker build is not one of these tests
-    (`acceptance_check.py` and a `docker compose up` are), so the gap between "the static
-    contract holds" and "the image exists" had nothing watching it.
+    here reads a stage's variable scope, and these tests deliberately do not build an image,
+    so the gap between "the static contract holds" and "the image exists" had nothing
+    watching it.
     """
     # Walk the raw file rather than `_dockerfile_instructions()`, which flattens stages and
     # drops the distinction this test *is* about.
@@ -1748,10 +1670,6 @@ def test_the_build_gate_runs_in_the_image_and_the_harnesses_compile():
     `build_gate.py` through the code's own functions, and it has to be *wired in* -- a gate
     nobody runs is a comment.
 
-    The other two files are checked for compiling rather than behaviour, because their
-    behaviour is `docker compose up` plus `docker compose exec`, which is the acceptance
-    run and not a unit test. A syntax error in either would otherwise surface as a
-    traceback halfway through that run.
     """
     gate_runs = [
         args
@@ -1769,9 +1687,8 @@ def test_the_build_gate_runs_in_the_image_and_the_harnesses_compile():
         "the build gate must be the last instruction: it checks the layout the earlier "
         "instructions produced"
     )
-    for path in (BUILD_GATE, ACCEPTANCE):
-        assert path.is_file(), f"{path} is referenced by the deployment but does not exist"
-        ast.parse(path.read_text(encoding="utf-8")), f"{path} does not parse"
+    assert BUILD_GATE.is_file(), "build_gate.py is referenced by the deployment but does not exist"
+    ast.parse(BUILD_GATE.read_text(encoding="utf-8")), "build_gate.py does not parse"
 
 
 def test_the_vendor_config_in_the_image_parses_and_says_what_the_gate_expects():
@@ -1818,42 +1735,6 @@ def test_the_vendor_config_in_the_image_parses_and_says_what_the_gate_expects():
         assert line is not None, f"config.example.toml no longer has a top-level `{key} = `"
 
 
-def test_the_documented_skip_reason_format_is_the_one_the_code_emits():
-    """Two format docs that the round-1 change invalidated, and a guard against the next one.
-
-    `app.js` and `job_row.html` both documented `duplicate:<relpath>|<relpath>`, which stopped
-    existing when `skip_reason` switched to `DuplicateHit.resolved`. Rendering is
-    format-agnostic -- the templates split on `|`, emit one `<li>` per path, and escape -- so
-    nothing broke and nothing failed, which is exactly why it went unnoticed.
-
-    Rather than assert the *absence* of a stale string -- which is a test that breaks on a
-    harmless rewording, and which my own first attempt did by quoting the old format literally
-    while "fixing" it -- this asserts the positive twice: the code emits one specific string,
-    and both docs say the paths are root-qualified, which is the part that changed.
-    """
-    from hub.dedup import DuplicateHit
-    from hub.scheduler import _skip_reason
-
-    emitted = _skip_reason(
-        DuplicateHit(matched=("artist/album",), resolved=("/library/a/artist/album",))
-    )
-    assert emitted == "duplicate:/library/a/artist/album", emitted
-
-    for path in (
-        REPO_ROOT / "hub/hub/web/static/app.js",
-        REPO_ROOT / "hub/hub/web/templates/job_row.html",
-    ):
-        body = path.read_text(encoding="utf-8")
-        assert "duplicate:" in body, f"{path.name} no longer documents the skip_reason format"
-        assert "root-qualified" in body, (
-            f"{path.name} does not say the paths are root-qualified, so a reader could still "
-            f"assume the bare-relpath format the code stopped emitting"
-        )
-        # Two paths, `|`-joined: the shape both files claim, asserted as a shape rather than as
-        # one literal, so a rewording that keeps the meaning does not fail.
-        assert "|" in body and "relpath" in body, (
-            f"{path.name} should say what joins the paths and what a path is built from"
-        )
 
 
 def _resolve_compose_interpolation(spec: str, env: dict[str, str]) -> str:
