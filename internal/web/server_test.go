@@ -179,3 +179,14 @@ func TestStaticAssetsArePublicAndNoCache(t *testing.T) {
 		}
 	}
 }
+
+func TestStaticCSSIsLightSakuraTheme(t *testing.T) {
+	if !strings.Contains(embeddedCSS, "color-scheme: light") || strings.Contains(embeddedCSS, "color-scheme: dark") {
+		t.Fatal("the UI theme must stay a light theme")
+	}
+	for _, token := range []string{"--pink-fill", "--pink-accent", "prefers-reduced-motion"} {
+		if !strings.Contains(embeddedCSS, token) {
+			t.Fatalf("embedded CSS is missing %s", token)
+		}
+	}
+}

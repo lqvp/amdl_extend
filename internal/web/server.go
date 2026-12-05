@@ -218,7 +218,7 @@ func (server *Server) sessionAPI(writer http.ResponseWriter, request *http.Reque
 }
 
 func page(title, body string) string {
-	return "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>" + html.EscapeString(title) + "</title><link rel=\"stylesheet\" href=\"/static/app.css\"></head><body>" + body + "</body></html>"
+	return "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>" + html.EscapeString(title) + "</title><link rel=\"preconnect\" href=\"https://fonts.googleapis.com\"><link rel=\"preconnect\" href=\"https://fonts.gstatic.com\" crossorigin><link href=\"https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&family=Jost:wght@500;700&family=Fira+Code:wght@400&display=swap\" rel=\"stylesheet\"><link rel=\"stylesheet\" href=\"/static/app.css\"></head><body>" + body + "</body></html>"
 }
 
 func (server *Server) loginPage(writer http.ResponseWriter, request *http.Request) {
