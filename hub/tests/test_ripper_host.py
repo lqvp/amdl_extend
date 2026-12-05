@@ -697,7 +697,7 @@ class _FakeTask:
     """Stands in for `src.task.Task` for the outcome the seam reads back.
 
     `status` is the *name* rather than the enum, because importing `src.task.Status` from a
-    test is the boundary `tests/test_ripper_host.py` exists to enforce. `_raise_unless_finished`
+    test is the boundary `tests/test_ripper_host.py` exists to enforce. `_finished_status`
     compares against the real enum, and these tests reach it only through the seam, so the
     string is turned into the real value by the fake -- through the same seam that
     `RipperHost` uses.
@@ -934,9 +934,9 @@ async def test_run_song_does_not_raise_when_upstream_says_already_exist(ripping_
     for downloads that did the right thing, and `test_..._reports_failure_by_returning` is the
     test that would have caught the over-correction.
     """
-    for outcome in ("DONE", "ALREADY_EXIST"):
+    for outcome, expected in (("DONE", "done"), ("ALREADY_EXIST", "already_exists")):
         ripping_host._ripper.outcome = outcome
-        await ripping_host.run_song(LEAF, force=False)  # no raise
+        assert await ripping_host.run_song(LEAF, force=False) == expected
     # Both really were attempted, so "no raise" is not "the call never happened".
     assert len(ripping_host._ripper.calls) == 2
     # And both really did register a task, which is what the outcome was read from. A version
@@ -1895,7 +1895,7 @@ def test_a_task_error_is_explained_on_its_way_into_the_job_message(tmp_path, mon
     host = RipperHost(tmp_path / "config.toml")
     host._started = True
     with pytest.raises(RipperHostError) as excinfo:
-        host._raise_unless_finished(LEAF, _Task())
+        host._finished_status(LEAF, _Task())
     assert "extended asset URLs" in str(excinfo.value)
 
 
