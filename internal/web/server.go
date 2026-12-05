@@ -48,6 +48,7 @@ func (server *Server) routes() {
 	server.mux.HandleFunc("GET /api/jobs/active", server.requireAuth(http.HandlerFunc(server.activeJobs)))
 	server.mux.HandleFunc("GET /api/jobs/lookup", server.requireAuth(http.HandlerFunc(server.lookupJobs)))
 	server.mux.HandleFunc("POST /api/jobs/requeue", server.requireAuth(http.HandlerFunc(server.requeueJobs)))
+	server.mux.HandleFunc("GET /api/jobs/export", server.requireAuth(http.HandlerFunc(server.exportJobs)))
 	server.mux.HandleFunc("POST /api/jobs/cancel", server.requireAuth(http.HandlerFunc(server.cancelJobs)))
 	server.mux.HandleFunc("DELETE /api/jobs/finished", server.requireAuth(http.HandlerFunc(server.deleteFinishedJobs)))
 	server.mux.HandleFunc("DELETE /api/jobs/pending", server.requireAuth(http.HandlerFunc(server.deletePendingJobs)))

@@ -107,3 +107,28 @@ func TestJobRetryCancelAndDeleteGuards(t *testing.T) {
 }
 
 func intString(id int64) string { return fmt.Sprintf("%d", id) }
+
+func TestJobExportCSVAndValidation(t *testing.T) {
+	server, store, cookie := newJobServer(t)
+	seedJob(t, store)
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, authed(httptest.NewRequest("GET", "/api/jobs/export?kind=queue&format=csv", nil), cookie))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if !strings.HasPrefix(recorder.Body.String(), "\ufeffid,url,url_type") {
+		t.Fatalf("csv prefix=%q", recorder.Body.String()[:40])
+	}
+	if !strings.Contains(recorder.Body.String(), "https://music.apple.com/jp/album/x/1") {
+		t.Fatalf("csv=%q", recorder.Body.String())
+	}
+	if !strings.HasPrefix(recorder.Header().Get("Content-Disposition"), "attachment; filename=\"amd-hub-queue-") {
+		t.Fatalf("disposition=%q", recorder.Header().Get("Content-Disposition"))
+	}
+
+	recorder = httptest.NewRecorder()
+	server.ServeHTTP(recorder, authed(httptest.NewRequest("GET", "/api/jobs/export?kind=bad", nil), cookie))
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("bad kind=%d", recorder.Code)
+	}
+}

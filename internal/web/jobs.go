@@ -1,12 +1,15 @@
 package web
 
 import (
+	"bytes"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/lqvp/amdl_extend/internal/jobs"
 )
@@ -371,4 +374,101 @@ func (server *Server) answerDeleted(writer http.ResponseWriter, ids []int64, err
 		return
 	}
 	writeJSON(writer, 200, map[string]any{"deleted": len(ids), "ids": ids})
+}
+
+var jobColumns = []string{"id", "url", "url_type", "adam_id", "title", "codec", "language", "force", "status", "skip_reason", "parent_id", "progress", "bytes_done", "bytes_total", "duration_ms", "error", "created_at", "started_at", "finished_at"}
+
+func exportRowValue(payload map[string]any, column string) any {
+	value := payload[column]
+	if pointer, ok := value.(*string); ok {
+		if pointer == nil {
+			return nil
+		}
+		return *pointer
+	}
+	if pointer, ok := value.(*int64); ok {
+		if pointer == nil {
+			return nil
+		}
+		return *pointer
+	}
+	if pointer, ok := value.(*float64); ok {
+		if pointer == nil {
+			return nil
+		}
+		return *pointer
+	}
+	return value
+}
+
+func exportCell(value any) string {
+	switch typed := value.(type) {
+	case nil:
+		return ""
+	case bool:
+		if typed {
+			return "1"
+		}
+		return "0"
+	default:
+		return fmt.Sprint(typed)
+	}
+}
+
+func (server *Server) exportJobs(writer http.ResponseWriter, request *http.Request) {
+	if !server.requireJobs(writer) {
+		return
+	}
+	kind := request.URL.Query().Get("kind")
+	if kind == "" {
+		kind = "history"
+	}
+	format := request.URL.Query().Get("format")
+	if format == "" {
+		format = "csv"
+	}
+	if kind != "queue" && kind != "history" {
+		writeError(writer, 400, fmt.Sprintf("%q is not an export kind. Use 'queue' or 'history'.", kind), nil)
+		return
+	}
+	if format != "csv" && format != "json" {
+		writeError(writer, 400, fmt.Sprintf("%q is not an export format. Use 'csv' or 'json'.", format), nil)
+		return
+	}
+	rows, err := server.jobs.ExportRows(kind)
+	if err != nil {
+		writeError(writer, 500, err.Error(), nil)
+		return
+	}
+	payloads := jobPayloads(rows)
+	if format == "json" {
+		writeJSON(writer, 200, payloads)
+		return
+	}
+	var body bytes.Buffer
+	body.WriteString("\ufeff")
+	output := csv.NewWriter(&body)
+	if err := output.Write(jobColumns); err != nil {
+		writeError(writer, 500, err.Error(), nil)
+		return
+	}
+	for _, payload := range payloads {
+		record := make([]string, len(jobColumns))
+		for index, column := range jobColumns {
+			record[index] = exportCell(exportRowValue(payload, column))
+		}
+		if err := output.Write(record); err != nil {
+			writeError(writer, 500, err.Error(), nil)
+			return
+		}
+	}
+	output.Flush()
+	if err := output.Error(); err != nil {
+		writeError(writer, 500, err.Error(), nil)
+		return
+	}
+	writer.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	writer.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="amd-hub-%s-%s.csv"`, kind, time.Now().UTC().Format("20060102150405")+"Z"))
+	writer.WriteHeader(200)
+	_, _ = writer.Write(body.Bytes())
 }
