@@ -4,14 +4,19 @@ import (
 	"bytes"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/lqvp/amdl_extend/internal/jobs"
+	"github.com/lqvp/amdl_extend/internal/resolver"
 )
 
 type queueState struct{ paused atomic.Bool }
@@ -472,4 +477,172 @@ func (server *Server) exportJobs(writer http.ResponseWriter, request *http.Reque
 	writer.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="amd-hub-%s-%s.csv"`, kind, time.Now().UTC().Format("20060102150405")+"Z"))
 	writer.WriteHeader(200)
 	_, _ = writer.Write(body.Bytes())
+}
+
+var acceptedCodecs = map[string]bool{"alac": true, "ec3": true, "ac3": true, "aac-binaural": true, "aac-downmix": true, "aac": true, "aac-legacy": true}
+
+type createJobsBody struct {
+	URLs     []string `json:"urls"`
+	Codec    string   `json:"codec"`
+	Language string   `json:"language"`
+	Force    bool     `json:"force"`
+}
+
+type enqueueOutcome struct {
+	created      []int64
+	deduplicated []int64
+	rejected     []string
+	problems     []map[string]any
+}
+
+func parentTypeFor(rawURL string, leafCount int) string {
+	if parsed := resolver.ParseAppleMusicURL(rawURL); parsed != nil {
+		for _, kind := range jobs.ParentTypes {
+			if parsed.Type == kind {
+				return kind
+			}
+		}
+	}
+	if parsedURL, err := url.Parse(rawURL); err == nil {
+		for _, part := range strings.Split(parsedURL.Path, "/") {
+			for _, kind := range jobs.ParentTypes {
+				if part == kind {
+					return kind
+				}
+			}
+		}
+	}
+	if leafCount == 1 {
+		return "song"
+	}
+	return "album"
+}
+
+func rejectedName(leaves []jobs.Leaf, rawURL string) string {
+	for index, leaf := range leaves {
+		if strings.TrimSpace(leaf.AdamID) == "" || strings.TrimSpace(leaf.Codec) == "" {
+			if strings.TrimSpace(leaf.Title) != "" {
+				return strings.TrimSpace(leaf.Title)
+			}
+			return fmt.Sprintf("track %d of %s", index+1, rawURL)
+		}
+	}
+	return "a track of " + rawURL
+}
+
+func problemDetail(err error) string {
+	message := strings.TrimSpace(err.Error())
+	if message == "" {
+		message = "no detail"
+	}
+	first := strings.Split(message, "\n")[0]
+	if len(first) > 300 {
+		first = first[:300]
+	}
+	return first
+}
+
+func (server *Server) createJobs(writer http.ResponseWriter, request *http.Request) {
+	if !server.requireJobs(writer) {
+		return
+	}
+	var body createJobsBody
+	if err := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 128*1024)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		writeError(writer, 400, "request body must be a JSON object", nil)
+		return
+	}
+	if len(body.URLs) == 0 {
+		writeError(writer, 400, "no URLs were given, so there is nothing to queue. `urls` is a list of Apple Music links -- a song, album, playlist, artist or music video.", nil)
+		return
+	}
+	if len(body.URLs) > 500 {
+		writeError(writer, 400, "at most 500 URLs may be queued at once", nil)
+		return
+	}
+	if !acceptedCodecs[body.Codec] {
+		writeError(writer, 400, fmt.Sprintf("codec %q is not one this client can rip (aac, aac-binaural, aac-downmix, aac-legacy, ac3, alac, ec3).", body.Codec), nil)
+		return
+	}
+	if server.deps.Catalog == nil {
+		writeError(writer, 503, "the downloader client is not started, so there is nothing to expand a URL against. This is a startup failure, not a bad request; the log says why.", nil)
+		return
+	}
+	language := strings.TrimSpace(body.Language)
+	if language == "" && server.deps.DefaultLanguage != nil {
+		language = strings.TrimSpace(server.deps.DefaultLanguage())
+	}
+	if language == "" {
+		writeError(writer, 400, "no language was given and the client's own config does not name one. It is asked for rather than defaulted: the library on disk was written with whatever this client was configured with, and metadata in a different language would never match a file name.", nil)
+		return
+	}
+
+	outcomes := make([]enqueueOutcome, len(body.URLs))
+	gate := make(chan struct{}, 5)
+	var wg sync.WaitGroup
+	for index, rawURL := range body.URLs {
+		wg.Add(1)
+		go func(index int, original string) {
+			defer wg.Done()
+			select {
+			case gate <- struct{}{}:
+				defer func() { <-gate }()
+			case <-request.Context().Done():
+				outcomes[index].problems = []map[string]any{{"url": original, "detail": request.Context().Err().Error()}}
+				return
+			}
+			cleaned := strings.TrimSpace(original)
+			leaves, err := resolver.Expand(request.Context(), cleaned, body.Codec, language, server.deps.Catalog)
+			if err != nil {
+				outcomes[index].problems = []map[string]any{{"url": original, "detail": problemDetail(err)}}
+				return
+			}
+			if len(leaves) == 0 {
+				outcomes[index].problems = []map[string]any{{"url": original, "detail": "that URL named no tracks -- an empty album, playlist or artist, which is an answer rather than a failure."}}
+				return
+			}
+			result, err := server.jobs.CreateBatch(cleaned, parentTypeFor(cleaned, len(leaves)), leaves, body.Force)
+			if err != nil {
+				var refused *jobs.BatchRefused
+				if errors.As(err, &refused) {
+					result = refused.Result
+					outcomes[index].rejected = append(outcomes[index].rejected, rejectedName(leaves, cleaned))
+					outcomes[index].problems = append(outcomes[index].problems, map[string]any{"url": original, "detail": refused.Error()})
+				} else {
+					outcomes[index].problems = []map[string]any{{"url": original, "detail": problemDetail(err)}}
+					return
+				}
+			}
+			outcomes[index].created = append(outcomes[index].created, result.Created...)
+			outcomes[index].deduplicated = append(outcomes[index].deduplicated, result.Deduplicated...)
+			if server.deps.RememberLeaves != nil && len(result.Created) > 0 {
+				_ = server.deps.RememberLeaves(leaves, result.Created)
+			}
+			if server.deps.PublishBatch != nil {
+				server.deps.PublishBatch(cleaned, result.Created, result.Deduplicated)
+			}
+		}(index, rawURL)
+	}
+	wg.Wait()
+
+	created := []int64{}
+	deduplicated := []int64{}
+	rejected := []string{}
+	problems := []map[string]any{}
+	for _, outcome := range outcomes {
+		created = append(created, outcome.created...)
+		deduplicated = append(deduplicated, outcome.deduplicated...)
+		rejected = append(rejected, outcome.rejected...)
+		problems = append(problems, outcome.problems...)
+	}
+	answer := map[string]any{"created": created, "skipped": []int64{}, "deduplicated": deduplicated, "rejected": rejected}
+	if len(problems) > 0 {
+		answer["problems"] = problems
+		if len(created) == 0 && len(deduplicated) == 0 {
+			answer["detail"] = problems[0]["detail"]
+			answer["url"] = problems[0]["url"]
+			writeJSON(writer, 400, answer)
+			return
+		}
+	}
+	writeJSON(writer, 200, answer)
 }

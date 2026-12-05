@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -201,6 +202,11 @@ func prepareSocket(path string) error {
 	}
 	if info.Mode()&os.ModeSocket == 0 {
 		return fmt.Errorf("adapter socket path %s exists and is not a socket; refusing to remove it", path)
+	}
+	connection, err := net.DialTimeout("unix", path, 200*time.Millisecond)
+	if err == nil {
+		_ = connection.Close()
+		return fmt.Errorf("adapter socket path %s is already serving a process; refusing to replace it", path)
 	}
 	return os.Remove(path)
 }
