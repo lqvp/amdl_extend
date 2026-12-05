@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"strings"
 	"unicode"
@@ -107,6 +108,11 @@ func LoadFrom(env map[string]string) (*Settings, error) {
 		return nil, err
 	}
 
+	wrapperHost := text(env, "AMD_WRAPPER_HOST", DefaultWrapperHost)
+	if !loopbackHost(wrapperHost) {
+		return nil, fmt.Errorf("AMD_WRAPPER_HOST must be a loopback address (127.0.0.1, ::1 or localhost), got %q: the wrapper API is unauthenticated and must never be reachable off the container loopback", wrapperHost)
+	}
+
 	return &Settings{
 		Password:         password,
 		Bind:             text(env, "AMD_BIND", DefaultBind),
@@ -115,7 +121,7 @@ func LoadFrom(env map[string]string) (*Settings, error) {
 		RipConcurrency:   ripConcurrency,
 		WrapperBinary:    text(env, "AMD_WRAPPER_BINARY", DefaultWrapperBinary),
 		WrapperBaseDir:   text(env, "AMD_WRAPPER_BASE_DIR", DefaultWrapperBaseDir),
-		WrapperHost:      text(env, "AMD_WRAPPER_HOST", DefaultWrapperHost),
+		WrapperHost:      wrapperHost,
 		WrapperPort:      wrapperPort,
 		WrapperLanes:     lanes,
 		DedupArtistScope: scope,
@@ -127,6 +133,16 @@ func LoadFrom(env map[string]string) (*Settings, error) {
 		AdapterPython:    text(env, "AMD_ADAPTER_PYTHON", DefaultAdapterPython),
 		M3U8Concurrency:  m3u8,
 	}, nil
+}
+
+func loopbackHost(raw string) bool {
+	host := strings.ToLower(strings.TrimSpace(raw))
+	if host == "localhost" {
+		return true
+	}
+	host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func text(env map[string]string, key, fallback string) string {
