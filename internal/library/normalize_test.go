@@ -78,3 +78,19 @@ func TestAudioFileAndStem(t *testing.T) {
 		}
 	}
 }
+
+func TestInvalidUTF8BytesRemainDistinct(t *testing.T) {
+	first := Normalize("a\xff.m4a", true)
+	second := Normalize("a\xfe.m4a", true)
+	if first == "" || second == "" {
+		t.Fatalf("invalid byte keys must survive when the name has alphanumeric text: %q / %q", first, second)
+	}
+	if first == second {
+		t.Fatalf("distinct invalid bytes collapsed to one key %q", first)
+	}
+
+	literalEscape := Normalize("a\U000f0000\U0000e0ff.m4a", true)
+	if literalEscape == first || literalEscape == second {
+		t.Fatalf("literal private-use characters collided with escaped invalid bytes: %q", literalEscape)
+	}
+}

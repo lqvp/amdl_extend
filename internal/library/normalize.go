@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
@@ -62,7 +63,7 @@ func StemOf(filename string) string {
 }
 
 func Normalize(name string, stripTrackPrefix bool) string {
-	key := norm.NFKC.String(name)
+	key := norm.NFKC.String(escapeInvalidUTF8(name))
 	key = cases.Fold().String(key)
 	key = StemOf(key)
 	if stripTrackPrefix {
@@ -101,6 +102,34 @@ func squeezeWhitespace(value string) string {
 		wrote = true
 	}
 	return builder.String()
+}
+
+// escapeInvalidUTF8 preserves distinct undecodable filename bytes instead of
+// letting Unicode normalization collapse them all to U+FFFD. Python gets this
+// uniqueness from os.listdir's surrogateescape strings. The escape is internal
+// only: U+F0000 is the introducer, literal introducers are doubled, and byte n
+// is represented as U+E000+n after the introducer.
+func escapeInvalidUTF8(value string) string {
+	if utf8.ValidString(value) && !strings.ContainsRune(value, '\U000f0000') {
+		return value
+	}
+	var escaped strings.Builder
+	escaped.Grow(len(value))
+	for len(value) > 0 {
+		char, width := utf8.DecodeRuneInString(value)
+		if char == utf8.RuneError && width == 1 {
+			escaped.WriteRune('\U000f0000')
+			escaped.WriteRune(0xe000 + rune(value[0]))
+			value = value[1:]
+			continue
+		}
+		if char == '\U000f0000' {
+			escaped.WriteRune(char)
+		}
+		escaped.WriteRune(char)
+		value = value[width:]
+	}
+	return escaped.String()
 }
 
 func isPythonWhitespace(char rune) bool {
