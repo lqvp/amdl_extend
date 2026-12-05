@@ -336,3 +336,22 @@ func TestRememberedLeafWinsOverStaleParentExpansion(t *testing.T) {
 		t.Fatalf("started=%#v", ripper.started)
 	}
 }
+
+func TestAnnounceIfIdleInvokesQueueIdleHook(t *testing.T) {
+	store, err := jobs.Open(filepath.Join(t.TempDir(), "jobs.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	called := false
+	scheduler := New(Options{
+		Store: store, Ripper: &fakeRipper{},
+		Hooks: Hooks{QueueIdle: func() { called = true }},
+	})
+	if err := scheduler.AnnounceIfIdle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Fatal("idle queue did not invoke the pass boundary hook")
+	}
+}

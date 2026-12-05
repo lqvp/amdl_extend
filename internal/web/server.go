@@ -20,6 +20,7 @@ type Dependencies struct {
 	DefaultLanguage func() string
 	RememberLeaves  func(leaves []jobs.Leaf, createdIDs []int64) error
 	PublishBatch    func(url string, created, deduplicated []int64)
+	SetPaused       func(paused bool)
 }
 
 type Server struct {

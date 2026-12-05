@@ -1,6 +1,7 @@
 package library
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -214,5 +215,65 @@ func TestScanRootsKeepsRootSpellingForSymlinkedRoot(t *testing.T) {
 	}
 	if len(scan.Albums) != 1 || scan.Albums[0].RelPath != "Artist/Album" {
 		t.Fatalf("unexpected albums: %#v", scan.Albums)
+	}
+}
+
+func TestScanCacheInitialScanIsSharedByConcurrentWaiters(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "Artist", "Album"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "Artist", "Album", "01 Song.m4a"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cache := NewScanCache([]string{root})
+	const waiters = 8
+	results := make(chan *LibraryScan, waiters)
+	errors := make(chan error, waiters)
+	start := make(chan struct{})
+	for range waiters {
+		go func() {
+			<-start
+			scan, err := cache.Current(context.Background())
+			results <- scan
+			errors <- err
+		}()
+	}
+	close(start)
+	first := <-results
+	if err := <-errors; err != nil {
+		t.Fatal(err)
+	}
+	for range waiters - 1 {
+		scan := <-results
+		if err := <-errors; err != nil {
+			t.Fatal(err)
+		}
+		if scan != first {
+			t.Fatal("concurrent initial scans did not share the first result")
+		}
+	}
+}
+
+func TestScanCacheInvalidateDiscardsAnInFlightResult(t *testing.T) {
+	root := t.TempDir()
+	cache := NewScanCache([]string{root})
+	first, err := cache.Current(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == nil {
+		t.Fatal("expected an initial scan")
+	}
+	cache.Invalidate()
+	if snapshot := cache.Snapshot(); snapshot != nil {
+		t.Fatal("invalidate left a stale snapshot visible")
+	}
+	second, err := cache.Current(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second == first {
+		t.Fatal("invalidate did not force a fresh scan")
 	}
 }

@@ -21,7 +21,7 @@ import (
 
 type queueState struct{ paused atomic.Bool }
 
-func jobPayload(job jobs.Job) map[string]any {
+func JobPayload(job jobs.Job) map[string]any {
 	return map[string]any{
 		"id": job.ID, "url": job.ParentURL, "url_type": job.ParentType, "adam_id": job.AdamID,
 		"title": job.Title, "codec": job.Codec, "language": job.Language, "force": job.Force,
@@ -35,7 +35,7 @@ func jobPayload(job jobs.Job) map[string]any {
 func jobPayloads(rows []jobs.Job) []map[string]any {
 	answer := make([]map[string]any, 0, len(rows))
 	for _, job := range rows {
-		answer = append(answer, jobPayload(job))
+		answer = append(answer, JobPayload(job))
 	}
 	return answer
 }
@@ -136,6 +136,9 @@ func (server *Server) jobCounts(writer http.ResponseWriter, request *http.Reques
 func (server *Server) pauseJobs(paused bool) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
 		server.queue.paused.Store(paused)
+		if server.deps.SetPaused != nil {
+			server.deps.SetPaused(paused)
+		}
 		writeJSON(writer, 200, map[string]any{"paused": paused})
 	}
 }
@@ -247,7 +250,7 @@ func (server *Server) getJob(writer http.ResponseWriter, request *http.Request) 
 		writeError(writer, 404, fmt.Sprintf("no job with id %d.", id), nil)
 		return
 	}
-	writeJSON(writer, 200, jobPayload(*job))
+	writeJSON(writer, 200, JobPayload(*job))
 }
 
 func (server *Server) deleteJob(writer http.ResponseWriter, request *http.Request) {
@@ -276,7 +279,7 @@ func (server *Server) deleteJob(writer http.ResponseWriter, request *http.Reques
 		return
 	}
 	job, _ = server.jobs.Get(id)
-	writeJSON(writer, 200, jobPayload(*job))
+	writeJSON(writer, 200, JobPayload(*job))
 }
 
 func (server *Server) retryJob(writer http.ResponseWriter, request *http.Request) {
@@ -307,7 +310,7 @@ func (server *Server) retryJob(writer http.ResponseWriter, request *http.Request
 		return
 	}
 	job, _ = server.jobs.Get(id)
-	writeJSON(writer, 200, jobPayload(*job))
+	writeJSON(writer, 200, JobPayload(*job))
 }
 
 func (server *Server) requeueJobs(writer http.ResponseWriter, request *http.Request) {

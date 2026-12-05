@@ -52,6 +52,7 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		"port":                  {"AMD_PORT": "65536"},
 		"short secret":          {"AMD_SESSION_SECRET": "abcdefghijklmnop"},
 		"low entropy secret":    {"AMD_SESSION_SECRET": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		"public wrapper host":   {"AMD_WRAPPER_HOST": "0.0.0.0"},
 	}
 	for name, extra := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -61,6 +62,18 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 			}
 			if _, err := LoadFrom(env); err == nil {
 				t.Fatal("invalid value accepted")
+			}
+		})
+	}
+}
+
+func TestWrapperHostAcceptsLoopbackSpellings(t *testing.T) {
+	for _, host := range []string{"127.0.0.1", "127.0.0.2", "::1", "[::1]", "localhost"} {
+		t.Run(host, func(t *testing.T) {
+			env := validEnv()
+			env["AMD_WRAPPER_HOST"] = host
+			if _, err := LoadFrom(env); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
