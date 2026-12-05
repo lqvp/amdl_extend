@@ -9,13 +9,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 )
 
 type Client struct {
-	baseURL string
-	http    *http.Client
+	baseURL   string
+	http      *http.Client
+	authToken string
 }
 
 func New(baseURL string, httpClient *http.Client) *Client {
@@ -23,6 +25,29 @@ func New(baseURL string, httpClient *http.Client) *Client {
 		httpClient = &http.Client{}
 	}
 	return &Client{baseURL: strings.TrimRight(baseURL, "/"), http: httpClient}
+}
+
+// NewUnix returns a client for the adapter's private Unix socket. The host in
+// the URL is a placeholder; the transport always dials socketPath.
+func NewUnix(socketPath, authToken string) *Client {
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			var dialer net.Dialer
+			return dialer.DialContext(ctx, "unix", socketPath)
+		},
+	}
+	return &Client{
+		baseURL:   "http://adapter",
+		http:      &http.Client{Transport: transport},
+		authToken: authToken,
+	}
+}
+
+// WithToken returns a copy that sends the adapter bearer token on every request.
+func (client *Client) WithToken(authToken string) *Client {
+	copy := *client
+	copy.authToken = authToken
+	return &copy
 }
 
 type RipRequest struct {
@@ -59,6 +84,12 @@ func (err APIError) Error() string {
 	return fmt.Sprintf("vendor adapter answered %d: %s", err.StatusCode, err.Detail)
 }
 
+func (client *Client) authorize(request *http.Request) {
+	if client.authToken != "" {
+		request.Header.Set("Authorization", "Bearer "+client.authToken)
+	}
+}
+
 func (client *Client) post(ctx context.Context, path string, payload any, result any) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -69,6 +100,7 @@ func (client *Client) post(ctx context.Context, path string, payload any, result
 		return err
 	}
 	request.Header.Set("Content-Type", "application/json")
+	client.authorize(request)
 	response, err := client.http.Do(request)
 	if err != nil {
 		return err
@@ -99,6 +131,7 @@ func (client *Client) get(ctx context.Context, path string, result any) error {
 	if err != nil {
 		return err
 	}
+	client.authorize(request)
 	response, err := client.http.Do(request)
 	if err != nil {
 		return err
@@ -152,11 +185,30 @@ func (client *Client) StreamKind(ctx context.Context, adamID string) (string, er
 	return result.Kind, err
 }
 
+func (client *Client) Health(ctx context.Context) (map[string]any, error) {
+	var result map[string]any
+	err := client.get(ctx, "/health", &result)
+	return result, err
+}
+
+func (client *Client) RenderSongFilename(ctx context.Context, rip RipRequest, trackNumber int) (string, error) {
+	payload := struct {
+		RipRequest
+		TrackNumber int `json:"track_number"`
+	}{RipRequest: rip, TrackNumber: trackNumber}
+	var result struct {
+		Filename string `json:"filename"`
+	}
+	err := client.post(ctx, "/v1/render-song-filename", payload, &result)
+	return result.Filename, err
+}
+
 func (client *Client) Events(ctx context.Context, ripID string) (<-chan RipEvent, <-chan error, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, client.baseURL+"/v1/rips/"+ripID+"/events", nil)
 	if err != nil {
 		return nil, nil, err
 	}
+	client.authorize(request)
 	response, err := client.http.Do(request)
 	if err != nil {
 		return nil, nil, err

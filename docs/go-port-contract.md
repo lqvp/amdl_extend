@@ -521,6 +521,11 @@ frontend自体はVite/Vue等へ丸ごと置き換えてよいが、操作面は�
 - [x] progress coalescing
 - [x] drain/recover/notify（boot-time recovery本体はJobStore、配線はAPI compositionで行う）
 
+### Phase 7.5 adapter process boundary
+
+- [x] Unix socket transportとbearer authを持つadapter client
+- [x] Python adapter child processの起動/停止/crash restart/backoff/log secret scrub
+
 ### Phase 8 API/frontend
 
 - [ ] auth/session/rate limit
