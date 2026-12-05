@@ -506,20 +506,20 @@ frontend自体はVite/Vue等へ丸ごと置き換えてよいが、操作面は�
 
 ### Phase 6 resolver/vendor client
 
-- [ ] adapter client timeout/error taxonomy
-- [ ] URL validation/SSRF guard
-- [ ] expand song/album/playlist/artist/music-video
-- [ ] pagination/Leaf validation
-- [ ] progress/terminal event mapping
+- [x] adapter client timeout/error taxonomy（長時間streamはclient timeoutを置かずcontextで制御）
+- [x] URL validation/SSRF guard
+- [x] expand song/album/playlist/artist/music-video
+- [x] pagination/Leaf validation
+- [x] progress/terminal event mapping
 
 ### Phase 7 scheduler
 
-- [ ] worker pool/pause/stopping
-- [ ] execution-time dedup
-- [ ] park/resume
-- [ ] codec fallback
-- [ ] progress coalescing
-- [ ] drain/recover/notify
+- [x] worker pool/pause/stopping
+- [x] execution-time dedup
+- [x] park/resume
+- [x] codec fallback
+- [x] progress coalescing
+- [x] drain/recover/notify（boot-time recovery本体はJobStore、配線はAPI compositionで行う）
 
 ### Phase 8 API/frontend
 

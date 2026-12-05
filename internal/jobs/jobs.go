@@ -716,6 +716,12 @@ func (store *Store) Stats() (map[string]any, error) {
 	return map[string]any{"counts": counts, "throughput": throughput, "per_minute": series}, nil
 }
 
+func (store *Store) MaxJobID() (int64, error) {
+	var id int64
+	err := store.db.QueryRow("SELECT COALESCE(MAX(id), 0) FROM job").Scan(&id)
+	return id, err
+}
+
 func (store *Store) Counts() (map[string]int64, error) {
 	rows, err := store.db.Query("SELECT status, COUNT(*) FROM job GROUP BY status")
 	if err != nil {
