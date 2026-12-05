@@ -125,7 +125,7 @@ All of it is in `.env`; see `.env.example` for the annotated list. The ones wort
 | `AMD_WRAPPER_LANES` | `1` | How many wrapper processes to run, i.e. how many of the account's devices to download through at once. See [Using more than one device](#using-more-than-one-device). |
 
 Every name in that table reaches the container, which is not a coincidence: a variable that
-`load_settings` reads but compose never passes on is a setting that looks configured and does
+the hub reads but compose never passes on is a setting that looks configured and does
 nothing, so `test_every_setting_load_settings_reads_is_somewhere_in_the_deployment` requires each
 one to be wired into compose's `environment:` block or an `ENV` in the `Dockerfile`. Being
 mentioned in `.env.example` does not count.

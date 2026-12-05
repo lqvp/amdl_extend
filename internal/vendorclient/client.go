@@ -12,6 +12,8 @@ import (
 	"net"
 	"net/http"
 	"strings"
+
+	"github.com/lqvp/amdl_extend/internal/jobs"
 )
 
 type Client struct {
@@ -62,6 +64,14 @@ type RipRequest struct {
 	IsMusicVideo bool   `json:"is_music_video"`
 	DurationMS   *int64 `json:"duration_ms"`
 	Force        bool   `json:"force"`
+}
+
+func RipRequestForLeaf(leaf jobs.Leaf, force bool) RipRequest {
+	return RipRequest{
+		AdamID: leaf.AdamID, Title: leaf.Title, AlbumName: leaf.AlbumName, ArtistName: leaf.ArtistName,
+		Codec: leaf.Codec, Language: leaf.Language, URL: leaf.URL, Storefront: leaf.Storefront,
+		IsMusicVideo: leaf.IsMusicVideo, DurationMS: leaf.DurationMS, Force: force,
+	}
 }
 
 type RipEvent struct {

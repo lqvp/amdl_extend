@@ -23,6 +23,7 @@ import (
 	"github.com/lqvp/amdl_extend/internal/library"
 	"github.com/lqvp/amdl_extend/internal/resolver"
 	"github.com/lqvp/amdl_extend/internal/scheduler"
+	"github.com/lqvp/amdl_extend/internal/vendorclient"
 	"github.com/lqvp/amdl_extend/internal/web"
 	"github.com/lqvp/amdl_extend/internal/wrappers"
 )
@@ -36,6 +37,10 @@ func run() int {
 	settings, err := config.Load()
 	if err != nil {
 		logger.Error("configuration error", "error", err)
+		return 1
+	}
+	if err := config.ValidateDownloadRoot(settings.VendorConfig, settings.LibraryRoots); err != nil {
+		logger.Error("vendor download path error", "error", err)
 		return 1
 	}
 
@@ -164,15 +169,7 @@ func run() int {
 	uiScanCache := library.NewScanCache(settings.LibraryRoots)
 	schedulerScanCache := library.NewScanCache(settings.LibraryRoots)
 	duplicateCheck := func(ctx context.Context, leaf jobs.Leaf) (string, bool, error) {
-		scan, err := schedulerScanCache.Current(ctx)
-		if err != nil {
-			return "", false, err
-		}
-		hit, err := library.FindDuplicate(scan, leaf.AlbumName, leaf.Title, leaf.ArtistName, settings.DedupArtistScope)
-		if err != nil || hit == nil {
-			return "", false, err
-		}
-		return "duplicate:" + strings.Join(hit.Resolved, "|"), true, nil
+		return checkDuplicate(ctx, schedulerScanCache, adapterClient, leaf, settings.DedupArtistScope)
 	}
 	readinessProbe := func(ctx context.Context) wrappers.Readiness {
 		states := wrapperPool.LaneReadiness(ctx)
@@ -299,4 +296,20 @@ func run() int {
 		}
 	}
 	return 0
+}
+
+func checkDuplicate(ctx context.Context, scanCache *library.ScanCache, client *vendorclient.Client, leaf jobs.Leaf, artistScope string) (string, bool, error) {
+	scan, err := scanCache.Current(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	rendered, err := client.RenderSongFilename(ctx, vendorclient.RipRequestForLeaf(leaf, false), 1)
+	if err != nil {
+		return "", false, fmt.Errorf("vendor adapter could not render the output filename: %w", err)
+	}
+	hit, err := library.FindDuplicate(scan, leaf.AlbumName, rendered, leaf.ArtistName, artistScope)
+	if err != nil || hit == nil {
+		return "", false, err
+	}
+	return "duplicate:" + strings.Join(hit.Resolved, "|"), true, nil
 }

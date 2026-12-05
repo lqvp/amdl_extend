@@ -6,6 +6,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -24,6 +25,7 @@ const (
 	DefaultRipConcurrency = 4
 	DefaultAdapterSocket  = "/data/adapter.sock"
 	DefaultAdapterPython  = "/opt/venv/bin/python"
+	DefaultVendorConfig   = "AppleMusicDecrypt/config.toml"
 	MinSessionSecretChars = 32
 	MinSecretDistinctChar = 8
 	MinPort               = 1
@@ -49,6 +51,7 @@ type Settings struct {
 	CodecFallback    bool
 	AdapterSocket    string
 	AdapterPython    string
+	VendorConfig     string
 }
 
 func Load() (*Settings, error) {
@@ -103,6 +106,13 @@ func LoadFrom(env map[string]string) (*Settings, error) {
 	if err != nil {
 		return nil, err
 	}
+	vendorConfig := text(env, "AMD_VENDOR_CONFIG", DefaultVendorConfig)
+	if !filepath.IsAbs(vendorConfig) {
+		vendorConfig, err = filepath.Abs(vendorConfig)
+		if err != nil {
+			return nil, fmt.Errorf("AMD_VENDOR_CONFIG cannot be made absolute: %w", err)
+		}
+	}
 	m3u8, err := m3u8Count(env)
 	if err != nil {
 		return nil, err
@@ -131,6 +141,7 @@ func LoadFrom(env map[string]string) (*Settings, error) {
 		CodecFallback:    codecFallback,
 		AdapterSocket:    text(env, "AMD_ADAPTER_SOCKET", DefaultAdapterSocket),
 		AdapterPython:    text(env, "AMD_ADAPTER_PYTHON", DefaultAdapterPython),
+		VendorConfig:     vendorConfig,
 		M3U8Concurrency:  m3u8,
 	}, nil
 }
