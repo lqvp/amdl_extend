@@ -57,6 +57,7 @@ session cookie:
 - `HttpOnly`, `SameSite=Lax`, `Path=/`。
 - `Secure`はrequestがTLSの時だけ。
 - tokenにはgenerationを含め、logout時のgeneration bumpで全tokenを無効化する。
+- tokenは発行から12時間（43200秒）で期限切れにし、cookieの`Max-Age`も同じ値にする。
 - rate limit keyはASGI peer address。`X-Forwarded-For`は読まない。
 
 ### 2.3 queue/job API
@@ -74,11 +75,11 @@ session cookie:
 | `POST /api/jobs/{id}/retry` | terminal rowを`queued`に戻す。active rowは409。`error`はclearせず、次回claim時にclearされる。 |
 | `POST /api/jobs/pause` | in-memory queue pause。`{"paused":true}`を返し`queue-control` frameをpublish。 |
 | `POST /api/jobs/resume` | 同上`{"paused":false}`。 |
-| `POST /api/jobs/requeue` | body `{scope:"failed"|"unfinished", parent_url?}`。`{requeued[], refused[]}`。dedupe slot占有で入れなかったrowは`refused`に必ず出す。 |
+| `POST /api/jobs/requeue` | body `{scope:"failed"\|"unfinished", parent_url?}`。`{requeued[], refused[]}`。dedupe slot占有で入れなかったrowは`refused`に必ず出す。 |
 | `POST /api/jobs/cancel` | body `{"parent_url":...}`必須。そのbatchのqueued/waitingをcancel。`{cancelled[], refused[]}`。runningは`refused`。未知groupなら両方空で200。 |
 | `DELETE /api/jobs/finished?parent_url=` | terminal rowを削除。`{"deleted":n,"ids":[]}`。runningは残る。削除idのleaf registry entryを忘れ、`deleted` frameをpublish。 |
 | `DELETE /api/jobs/pending` | queued/waiting rowを削除。runningは残る。応答と副作用はfinishedと同じ。 |
-| `GET /api/jobs/export?kind=&format=` | `kind=queue|history`, `format=csv|json`。queueはactive id ASC、historyはterminal id DESC。CSVはBOM+UTF-8、RFC4180 quoting、attachment。 |
+| `GET /api/jobs/export?kind=&format=` | `kind=queue\|history`, `format=csv\|json`。queueはactive id ASC、historyはterminal id DESC。CSVはBOM+UTF-8、RFC4180 quoting、attachment。 |
 
 job JSON shapeは`Job` dataclassの`asdict`に`estimated_bytes`を加えたもの。`force`はbool。`is_music_video`は永続化されていないので **返さない**。
 
@@ -119,11 +120,11 @@ endpoint一覧:
 
 ## 3. WebSocket `/api/jobs/ws`
 
-1. cross-origin handshakeは4403でclose。session無効は4401。
+1. cross-origin handshakeは4403でclose。session無効は4401。接続中もwaitごとにsessionを再確認し、無効になった場合はreason `authentication expired`で4401 close。
 2. 最初のframeは`kind:"snapshot"`。
 3. snapshot keys: `jobs`, `history_has_more`, `history_before_id`, `counts`, `queue_paused`, `log`。
 4. live frameは1 channel `jobs`から順序付きで流す。job eventとwrapper logを別channelにしない。
-5. heartbeatは`{"kind":"heartbeat"}`、20秒間隔。
+5. heartbeatは`{"kind":"heartbeat"}`。固定tickerではなく、eventが20秒無かった時だけ送る。messageごとにidle waitをrestartするので、busy streamではheartbeatが出ないことがある。
 6. subscriber backlog超過は1013 `event backlog exceeded`でclose。
 7. reconnect後はsnapshotが正であり、broker backlog replayでstateを再構築しない。
 
@@ -241,7 +242,7 @@ connection pragmas:
 Goへ移植する前にPython fixtureからgolden testを作る。少なくとも以下を固定する。
 
 - Unicode/case folding、空白整理、記号/装飾の扱い。
-- track prefix strippingはtitle側だけ。
+- track prefix strippingはtitle/artist側で有効。strict dedupでは両artist値にもprefix strippingありの`normalize()`を使い、例えば`429 & nyankobrq`と`& nyankobrq`を一致させる。
 - album keyは`normalize(name, strip_track_prefix=False)`。
 - `normalize`は非冪等。二度適用するとkeyが変わりうるので、scan保存済みkeyを再度normalizeしない。
 - audio extension判定と`.part` leftover除外。
@@ -256,13 +257,13 @@ Goへ移植する前にPython fixtureからgolden testを作る。少なくと�
 - artistはdirectory構造からbest effortで導出し、unknownは`None`。
 - `AlbumDir`: `{root_index,relpath,name,artist,track_keys,track_names,track_display}`。
 - `LibraryScan`: `{roots,reachable,albums,by_name}`。`degraded`と`per_root`は導出。
-- scan cacheはmemory内だけ。queue critical pathや5秒stats pollが新規walkを起こさない。
+- scan cacheはmemory内だけ。queue critical pathや5秒stats pollが新規walkを起こさない。ただしschedulerの各`run_pool` passでは、最初にdedupが必要なjobでfresh walkを1回行い、そのpass内のworkerだけで共有する。passを超えて持ち越さない。
 
 ### 5.3 dedup
 
 - `find_duplicate`はpure function。cache/DB/filesystem readを持たない。
-- 入力は`LibraryScan`とleaf metadataだけ。
-- loose scope: normalized album+title一致でcandidate。
+- 入力は`LibraryScan`、album名、artist名、rendered file name（`render_song_filename(leaf)`の結果）だけ。`leaf.title`は渡さない。
+- loose scope: normalized album + rendered file name一致でcandidate。
 - strict scope: 加えてnormalized artist一致必須。artist unknownはmatchしない。
 - skip decisionはenqueue時ではなくexecution時。queued中にfileが消える可能性があるため。
 - execution時の`track_title`は`Leaf.title`ではなく、upstream filename templateをrenderした出力file basename。`normalize`非冪等なのでここを取り違えると重複判定が変わる。
@@ -298,22 +299,52 @@ vendor adapter実装済みendpointを使う。Go側責務とadapter側責務を�
 
 ### 6.3 adapter HTTP contract（実装済み）
 
-- `GET /health`
-- `GET /v1/region-language`
-- `GET /v1/wrapper-status`
-- `GET /v1/stream-kind/{adam_id}`
-- `POST /v1/catalog/real-url`
-- `POST /v1/catalog/song-info`
-- `POST /v1/catalog/album-info`
-- `POST /v1/catalog/album-tracks`
-- `POST /v1/catalog/playlist-info-tracks`
-- `POST /v1/catalog/playlist-tracks`
-- `POST /v1/catalog/artist-albums`
-- `POST /v1/render-song-filename`
-- `POST /v1/rips`
-- `GET /v1/rips/{rip_id}`
-- `GET /v1/rips/{rip_id}/events`
-- `POST /v1/rips/{rip_id}/cancel`
+- `GET /health` → `{ok, active_rips, region_language}`
+- `GET /v1/region-language` → `{language}`
+- `GET /v1/wrapper-status` → upstream wrapper statusのJSON pass-through
+- `GET /v1/stream-kind/{adam_id}` → `{kind}`
+- `POST /v1/catalog/real-url` body `{url}` → `{url}`
+- `POST /v1/catalog/song-info` body `{song_id,storefront,lang}` → upstream object JSON
+- `POST /v1/catalog/album-info` body `{album_id,storefront,lang}` → upstream object JSON
+- `POST /v1/catalog/album-tracks` body `{album_id,storefront,lang,offset?}` → upstream object JSON
+- `POST /v1/catalog/playlist-info-tracks` body `{playlist_id,storefront,lang}` → upstream object JSON
+- `POST /v1/catalog/playlist-tracks` body `{playlist_id,storefront,lang,offset?}` → upstream object JSON
+- `POST /v1/catalog/artist-albums` body `{artist_id,storefront,lang,offset?}` → upstream object JSON
+- `POST /v1/render-song-filename` body `RipRequest + {track_number}` → `{filename}`
+- `POST /v1/rips` body `RipRequest` → 202 `{rip_id}`。active duplicate `adam_id`は409。
+- `GET /v1/rips/{rip_id}` → `{rip_id,adam_id,finished,last_event}`
+- `GET /v1/rips/{rip_id}/events` → `application/x-ndjson`。history replay後にlive eventを流し、terminalでclose。
+- `POST /v1/rips/{rip_id}/cancel` → `{cancelled,finished}`
+
+`RipRequest` shape:
+
+```json
+{
+  "adam_id": "...",
+  "title": "...",
+  "album_name": "...",
+  "artist_name": "...",
+  "codec": "alac",
+  "language": "ja",
+  "url": "https://music.apple.com/...",
+  "storefront": "jp",
+  "is_music_video": false,
+  "duration_ms": 123456,
+  "force": false
+}
+```
+
+required fieldsは`adam_id,title,album_name,artist_name,codec,language,url,storefront`。`is_music_video=false`, `duration_ms=null`, `force=false`がdefault。extra fieldは拒否する。
+
+NDJSON event shape:
+
+```json
+{"type":"progress","rip_id":"...","adam_id":"...","bytes_done":1,"bytes_total":2,"fraction":0.5}
+{"type":"terminal","rip_id":"...","adam_id":"...","status":"done"}
+{"type":"terminal","rip_id":"...","adam_id":"...","status":"failed","error":"..."}
+```
+
+progress historyはlatestだけを保持し、terminal historyは保持する。terminal statusは`done|already_exists|failed|cancelled`。
 
 security/semantics already fixed:
 
@@ -340,9 +371,9 @@ Go版が再現すべき状態遷移:
 8. wrapper復帰/login成功で`waiting`を`queued`へ戻す。復帰判定は2秒stableであること。
 9. legacy-onlyと判定できたら一度だけ`aac-legacy`へcodec fallbackする。`stream_kind == "legacy"`の観測が必須で、marker textだけでは決めない。
 10. progressは`adam_id`でjobへrouteする。track名を欠いたreadingだけsingle-worker fallbackとして`current_job`相当を使ってよい。
-11. progress writeはcoalesceする。terminal writeは必ず行う。現行thresholdは0.5秒または1%未満の変化をsuppress。
+11. progress writeはcoalesceする。terminal writeは必ず行う。現行はfraction変化が1%未満かつ前回writeから0.5秒未満のreadingをsuppressする。
 12. queueが空ならwrapper readinessをprobeしない。queued/waitingがある時だけ必要なprobeを行う。
-13. shutdown時はin-flight完了を待つdrainを行う。現行上限300秒。timeout/cancelされたjobは`cancelled`または再起動後recover対象として二重実行しない。
+13. shutdown時はin-flight完了を待つdrainを行う。現行上限300秒。drain timeoutでworkerをcancelした場合、そのjobは`cancelled`として終了し、boot-time interrupted recoveryや自動retryの対象にしない。boot recoveryはprocess interruption後に`running`のまま残ったrowだけを対象にする。
 14. queue drain時のnotification webhookは任意。URLが空なら送らない。payloadは`{"event":"queue-idle","queue":counts}`で、timeout 5秒・1 retryまで。失敗はjob failureにしない。
 15. adapter unavailableとwrapper unavailableを区別する。adapter unavailableをwrapper parkと混同しない。
 16. restart後にleaf metadataが無いjobはparent URLを再expandする。`(parent_url, codec, language)`をkeyに expansionをcacheし、同一parentのconcurrent walkは1回にjoinする。失敗はcacheしない。

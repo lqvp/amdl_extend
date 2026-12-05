@@ -209,7 +209,7 @@ adapter側が担当するもの:
 成果物:
 
 - [`docs/go-port-contract.md`](./go-port-contract.md) — API/state/schema/adapter/frontend acceptanceのbaseline
-- golden fixture集 — 実装フェーズで本書の抽出順に従って追加する
+- golden fixture集 — 実装フェーズでcontract文書Section 11の抽出順に従って追加する
 - module別porting checklist — contract文書末尾で管理する
 
 ### Phase 1: Python vendor adapter設計・実装
