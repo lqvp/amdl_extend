@@ -236,7 +236,7 @@ async function loadMoreActive() {
 async function loadHistory(reset) {
   if (reset) {
     state.history = [];
-    state.historyBeforeId = state.snapshot?.history_before_id || '';
+    state.historyBeforeId = '';
   }
   const query = state.historyBeforeId ? `?before_id=${encodeURIComponent(state.historyBeforeId)}&limit=100` : '?limit=100';
   const page = await api(`/api/jobs/history${query}`);
