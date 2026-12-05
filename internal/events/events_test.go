@@ -143,3 +143,22 @@ func TestRecentLogKeepsNumberedLines(t *testing.T) {
 		t.Fatal("epoch missing")
 	}
 }
+
+func TestBacklogReplayDoesNotConsumeLiveQueueCapacity(t *testing.T) {
+	broker := NewBroker(1)
+	for index := 0; index < 3; index++ {
+		if err := broker.Publish("jobs", map[string]int{"id": index}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	subscription, err := broker.Subscribe("jobs", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer subscription.Close()
+	for index := 0; index < 3; index++ {
+		if got := next(t, subscription); got != fmt.Sprintf(`{"id":%d}`, index) {
+			t.Fatalf("replayed = %s", got)
+		}
+	}
+}

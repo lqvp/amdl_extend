@@ -102,13 +102,7 @@ func (broker *Broker) Subscribe(channel string, replay bool, initial func() any)
 	if replay {
 		messages = append(messages, state.history...)
 	}
-	for _, message := range messages {
-		if len(subscriber.queue) >= cap(subscriber.queue) {
-			subscriber.overrun++
-			continue
-		}
-		subscriber.queue <- message
-	}
+	subscriber.pending = messages
 	broker.mu.Unlock()
 	return subscriber, nil
 }
@@ -138,11 +132,17 @@ type Subscription struct {
 	queue   chan string
 	limit   int
 	overrun int
+	pending []string
 	done    chan struct{}
 	closeMu sync.Once
 }
 
 func (subscription *Subscription) Next(ctx context.Context) (string, error) {
+	if len(subscription.pending) > 0 {
+		message := subscription.pending[0]
+		subscription.pending = subscription.pending[1:]
+		return message, nil
+	}
 	select {
 	case message := <-subscription.queue:
 		subscription.broker.mu.Lock()
