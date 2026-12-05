@@ -24,6 +24,7 @@ func (server *Server) streamJobs(writer http.ResponseWriter, request *http.Reque
 	if err != nil {
 		return
 	}
+	defer func() { _ = connection.CloseNow() }()
 	origin := request.Header.Get("Origin")
 	if origin != "" {
 		parsed, err := url.Parse(origin)
