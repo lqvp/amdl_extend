@@ -85,6 +85,7 @@ func TestPythonIntegerSpellings(t *testing.T) {
 		value int
 	}{
 		{"AMD_PORT", "８０８０", 8080},
+		{"AMD_PORT", "𝟠𝟘𝟠𝟘", 8080},
 		{"AMD_PORT", "8_080", 8080},
 		{"AMD_PORT", " 8080\u2003", 8080},
 		{"AMD_WRAPPER_LANES", "２", 2},

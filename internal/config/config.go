@@ -270,14 +270,10 @@ func pythonInt(raw string) (int, error) {
 			return 0, fmt.Errorf("underscore must separate digits")
 		}
 		for _, char := range part {
-			if !unicode.IsDigit(char) {
+			digit, ok := decimalDigitValue(char)
+			if !ok {
 				return 0, fmt.Errorf("non-decimal character %q", char)
 			}
-			zero := char
-			for zero > 0 && unicode.IsDigit(zero-1) {
-				zero--
-			}
-			digit := int(char - zero)
 			if value > (math.MaxInt-digit)/10 {
 				return 0, fmt.Errorf("integer overflows int")
 			}
@@ -285,6 +281,28 @@ func pythonInt(raw string) (int, error) {
 		}
 	}
 	return sign * value, nil
+}
+
+func decimalDigitValue(char rune) (int, bool) {
+	for _, digitRange := range unicode.Nd.R16 {
+		lo := rune(digitRange.Lo)
+		if char < lo {
+			break
+		}
+		if char <= rune(digitRange.Hi) {
+			return int(char-lo) % 10, true
+		}
+	}
+	for _, digitRange := range unicode.Nd.R32 {
+		lo := rune(digitRange.Lo)
+		if char < lo {
+			break
+		}
+		if char <= rune(digitRange.Hi) {
+			return int(char-lo) % 10, true
+		}
+	}
+	return 0, false
 }
 
 func isPythonWhitespace(char rune) bool {
