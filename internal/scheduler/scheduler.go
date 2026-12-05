@@ -345,12 +345,13 @@ func (scheduler *Scheduler) RunOnce(ctx context.Context) (bool, error) {
 		return true, scheduler.mark(job.ID, "queued", nil)
 	}
 	defer func() {
+		scheduler.forgetLeaf(job.ID)
 		if adamID != "" {
 			scheduler.unregisterInFlight(adamID)
 		}
 	}()
 	err = scheduler.execute(ctx, *job)
-	if errors.Is(err, context.Canceled) {
+	if isCancellation(err) {
 		_ = scheduler.mark(job.ID, "cancelled", map[string]any{"error": "the hub shut down while this was running"})
 	}
 	return true, err
@@ -392,11 +393,12 @@ func (scheduler *Scheduler) worker(ctx context.Context) error {
 			continue
 		}
 		err = scheduler.execute(ctx, *job)
+		scheduler.forgetLeaf(job.ID)
 		if adamID != "" {
 			scheduler.unregisterInFlight(adamID)
 		}
 		if err != nil {
-			if errors.Is(err, context.Canceled) {
+			if isCancellation(err) {
 				_ = scheduler.mark(job.ID, "cancelled", map[string]any{"error": "the hub shut down while this was running"})
 				return err
 			}
@@ -462,7 +464,7 @@ func (scheduler *Scheduler) unregisterInFlight(adamID string) {
 func (scheduler *Scheduler) execute(ctx context.Context, job jobs.Job) error {
 	leaf, err := scheduler.leafFor(ctx, job)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if isCancellation(err) {
 			return err
 		}
 		message := fmt.Sprintf("adam_id=%s could not be expanded from %s any more: %v", adamID(&job), job.ParentURL, err)
@@ -564,6 +566,10 @@ func (scheduler *Scheduler) applyProgress(jobID int64, event vendorclient.RipEve
 	}
 }
 
+func isCancellation(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
 func abs(value float64) float64 {
 	if value < 0 {
 		return -value
@@ -649,7 +655,7 @@ func (scheduler *Scheduler) retryWithLegacyCodec(ctx context.Context, job jobs.J
 }
 
 func (scheduler *Scheduler) leafFor(ctx context.Context, job jobs.Job) (*jobs.Leaf, error) {
-	if leaf, ok := scheduler.rememberedLeaf(job.ID); ok {
+	if leaf, ok := scheduler.rememberedLeaf(job.ID); ok && leaf.Codec == job.Codec {
 		if job.DurationMS == nil && leaf.DurationMS != nil {
 			_ = scheduler.store.SetDuration(job.ID, leaf.DurationMS)
 		}
@@ -741,6 +747,12 @@ func (scheduler *Scheduler) rememberLeaf(jobID int64, leaf jobs.Leaf) {
 	}
 }
 
+func (scheduler *Scheduler) forgetLeaf(jobID int64) {
+	scheduler.mu.Lock()
+	delete(scheduler.leaves, jobID)
+	scheduler.mu.Unlock()
+}
+
 func (scheduler *Scheduler) durationsWereWritten(key expansionKey) bool {
 	scheduler.mu.Lock()
 	defer scheduler.mu.Unlock()
@@ -764,10 +776,12 @@ func (scheduler *Scheduler) resolveExpansion(ctx context.Context, key expansionK
 			return nil, 0, ctx.Err()
 		}
 	}
+	scheduler.mu.Unlock()
 	baselineJobID, err := scheduler.store.MaxJobID()
 	if err != nil {
 		return nil, 0, err
 	}
+	scheduler.mu.Lock()
 	call := &expansionCall{done: make(chan struct{}), baselineJobID: baselineJobID}
 	scheduler.expansions[key] = call
 	scheduler.expansionOrder = append(scheduler.expansionOrder, key)
