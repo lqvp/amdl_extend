@@ -212,6 +212,7 @@ func run() int {
 					publishLog("wrapper problem: " + problem)
 				}
 			},
+			QueueIdle: scanCache.Invalidate,
 		},
 	})
 	if recovered, err := store.RecoverInterrupted(); err == nil && recovered > 0 {

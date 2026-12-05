@@ -49,6 +49,7 @@ type Hooks struct {
 	PublishLog            func(line string)
 	PublishPool           func(running, limit int)
 	PublishWrapperProblem func(problem string)
+	QueueIdle             func()
 }
 
 type Options struct {
@@ -826,7 +827,13 @@ func (scheduler *Scheduler) AnnounceIfIdle(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if counts["queued"] != 0 || counts["running"] != 0 || counts["waiting"] != 0 || scheduler.notificationURL == "" {
+	if counts["queued"] != 0 || counts["running"] != 0 || counts["waiting"] != 0 {
+		return nil
+	}
+	if scheduler.hooks.QueueIdle != nil {
+		scheduler.hooks.QueueIdle()
+	}
+	if scheduler.notificationURL == "" {
 		return nil
 	}
 	payload, err := json.Marshal(map[string]any{"event": "queue-idle", "queue": counts})
