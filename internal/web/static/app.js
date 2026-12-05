@@ -47,7 +47,7 @@ const del = path => api(path, {method: 'DELETE'});
 
 function renderShell() {
   app.innerHTML = `
-    <header class="bar">
+    <header class="bar"><div class="bar-inner">
       <a class="brand" href="/">amd-hub</a>
       <nav class="tabs">
         <button data-tab="queue">Queue</button>
@@ -55,7 +55,7 @@ function renderShell() {
         <button data-tab="wrapper">Wrapper</button>
       </nav>
       <form class="logout" method="post" action="/logout"><button>Log out</button></form>
-    </header>
+    </div></header>
     <div id="health"></div>
     <main class="wrap" id="main"></main>`;
   for (const button of app.querySelectorAll('[data-tab]')) {
@@ -75,29 +75,32 @@ function render() {
   else renderQueue();
 }
 
-function countCards(counts) {
-  const cards = Object.entries(counts || {})
-    .filter(([name, count]) => name !== 'total' && count)
-    .map(([name, count]) => `<div class="card"><span class="muted">${esc(name)}</span><b>${number(count)}</b></div>`);
-  return cards.join('') || '<div class="card"><span class="muted">queue</span><b>0</b></div>';
-}
-
-function statsCards() {
-  if (!state.stats) return '';
-  const disk = state.stats.disk;
-  const throughput = state.stats.throughput || {};
-  const library = state.stats.library || {};
+function summaryCards(counts) {
+  const throughput = state.stats?.throughput || {};
+  const disk = state.stats?.disk;
+  const library = state.stats?.library || {};
+  const running = counts.running || 0;
+  const queued = (counts.queued || 0) + (counts.waiting || 0);
+  const done = counts.done || 0;
+  const failed = counts.failed || 0;
+  const skipped = counts.skipped || 0;
   return `
-    <div class="card"><span class="muted">done / 5 min</span><b>${number(throughput.done_5m)}</b></div>
-    <div class="card"><span class="muted">processed / 5 min</span><b>${number(throughput.processed_5m)}</b></div>
-    <div class="card"><span class="muted">disk free</span><b>${disk ? bytes(disk.free) : 'unknown'}</b></div>
-    <div class="card"><span class="muted">library</span><b>${library.scanning ? 'scanning' : number(library.albums)}</b></div>`;
+    <div class="card"><span class="muted">queue</span><b>${number(running)}</b><div class="card-detail">running · ${number(queued)} waiting</div></div>
+    <div class="card"><span class="muted">results</span><b>${number(done)}</b><div class="card-detail">done · ${number(failed)} failed · ${number(skipped)} skipped</div></div>
+    <div class="card"><span class="muted">throughput</span><b>${number(throughput.done_5m)}<span class="card-sub">/${number(throughput.processed_5m)}</span></b><div class="card-detail">done/processed · 5 min</div></div>
+    <div class="card"><span class="muted">capacity</span><b>${disk ? bytes(disk.free) : 'unknown'}</b><div class="card-detail">free · ${library.scanning ? 'scanning library' : `${number(library.albums)} albums`}</div></div>`;
 }
 
 function progressText(job) {
   const hasProgress = typeof job.progress === 'number' && Number.isFinite(job.progress);
   const progress = hasProgress ? job.progress : 0;
-  const parts = [hasProgress ? `${Math.round(progress * 100)}%` : 'progress unknown'];
+  if (!hasProgress) {
+    if (job.status === 'queued') return 'waiting in queue';
+    if (job.status === 'waiting') return 'waiting for wrapper';
+    if (job.status === 'running') return job.bytes_done ? `${bytes(job.bytes_done)} downloaded` : 'starting download';
+    return '';
+  }
+  const parts = [`${Math.round(progress * 100)}%`];
   if (job.bytes_total) parts.push(`${bytes(job.bytes_done || 0)} / ${bytes(job.bytes_total)}`);
   else if (job.bytes_done) parts.push(`${bytes(job.bytes_done)} downloaded`);
   if (job.status === 'running' && progress > 0.01 && job.started_at) {
@@ -110,20 +113,28 @@ function progressText(job) {
   return parts.join(' · ');
 }
 
+function jobMeta(job) {
+  return [job.adam_id ? `adam ${job.adam_id}` : '', job.url_type || '', job.language || '']
+    .filter(Boolean)
+    .join(' · ');
+}
+
 function jobRow(job) {
   const active = activeStatuses.has(job.status);
   const terminal = !active;
   const hasProgress = typeof job.progress === 'number' && Number.isFinite(job.progress);
   const showProgressBar = hasProgress || job.status === 'running';
+  const detail = `${job.skip_reason ? `<div class="warn small">${esc(job.skip_reason)}</div>` : ''}${job.error ? `<div class="bad small">${esc(job.error)}</div>` : ''}`;
+  const text = progressText(job);
   return `<tr id="job-${job.id}" class="${esc(job.status)}">
     <td>${job.id}</td>
-    <td><b>${esc(job.title || job.adam_id || job.url)}</b><div class="muted small">${esc(job.url)}</div></td>
-    <td>${esc(job.status)}${job.skip_reason ? `<div class="warn small">${esc(job.skip_reason)}</div>` : ''}${job.error ? `<div class="bad small">${esc(job.error)}</div>` : ''}</td>
+    <td class="track-cell"><span class="track-title" title="${esc(job.url)}">${esc(job.title || job.adam_id || job.url)}</span><div class="track-meta">${esc(jobMeta(job))}</div>${detail}</td>
+    <td><span class="status-badge status-${esc(job.status)}">${esc(job.status)}</span></td>
     <td>${esc(job.codec)}</td>
-    <td>${showProgressBar ? `<progress max="1" ${hasProgress ? `value="${job.progress}"` : ''}></progress>` : '<span class="muted">—</span>'}<div class="muted small">${progressText(job)}</div></td>
+    <td class="progress-cell">${showProgressBar ? `<progress max="1" ${hasProgress ? `value="${job.progress}"` : ''}></progress>` : ''}${text ? `<div class="progress-text">${text}</div>` : ''}</td>
     <td class="actions">
       ${terminal ? `<button data-retry="${job.id}">Retry</button>` : ''}
-      ${job.status === 'queued' || job.status === 'waiting' ? `<button data-cancel="${job.id}">Cancel</button><button data-cancel-batch="${esc(job.url)}">Cancel batch</button>` : ''}
+      ${job.status === 'queued' || job.status === 'waiting' ? `<button data-cancel="${job.id}">Cancel</button><button data-cancel-batch="${esc(job.url)}" title="Cancel all jobs for this parent URL">Batch</button>` : ''}
     </td>
   </tr>`;
 }
@@ -157,38 +168,40 @@ function renderQueue() {
   const active = jobs.filter(job => activeStatuses.has(job.status));
   const terminal = jobs.filter(job => !activeStatuses.has(job.status));
   document.getElementById('main').innerHTML = `
-    <section class="grid cards">${countCards(counts)}${statsCards()}</section>
+    <section class="grid cards">${summaryCards(counts)}</section>
     <section class="panel stack mt">
       <h2>Add downloads</h2>
-      <form id="add-form" class="stack">
+      <form id="add-form" class="add-form">
         <textarea id="urls" placeholder="Apple Music URLs, one per line"></textarea>
-        <div class="row">
-          <select id="codec"><option>alac</option><option>aac</option><option>aac-legacy</option><option>ec3</option><option>ac3</option><option>aac-binaural</option><option>aac-downmix</option></select>
-          <input id="language" placeholder="language" size="8">
-          <label><input id="force" type="checkbox"> force</label>
-          <button class="primary">Queue</button>
+        <div class="form-side">
+          <label class="field"><span>Codec</span><select id="codec"><option>alac</option><option>aac</option><option>aac-legacy</option><option>ec3</option><option>ac3</option><option>aac-binaural</option><option>aac-downmix</option></select></label>
+          <label class="field"><span>Language</span><input id="language" placeholder="auto"></label>
+          <label class="check-field"><input id="force" type="checkbox"> force existing files</label>
+          <button class="primary queue-submit">Queue downloads</button>
+        </div>
+        <div class="queue-actions">
           <button type="button" id="pause">${snapshot.queue_paused ? 'Resume queue' : 'Pause queue'}</button>
           <button type="button" id="requeue-failed">Requeue failed</button>
           <button type="button" id="clearf">Clear finished</button>
           <button type="button" id="clearp">Clear pending</button>
         </div>
-        <div class="row small">
-          Export:
+        <div class="export-links">
+          <span>Export</span>
           <a href="/api/jobs/export?kind=queue&format=csv">queue CSV</a>
           <a href="/api/jobs/export?kind=queue&format=json">queue JSON</a>
           <a href="/api/jobs/export?kind=history&format=csv">history CSV</a>
           <a href="/api/jobs/export?kind=history&format=json">history JSON</a>
         </div>
-        <div class="muted" id="enqueue-result"></div>
+        <div class="muted field-wide" id="enqueue-result"></div>
       </form>
     </section>
     <section class="panel mt">
-      <div class="row"><h2 class="grow">Active jobs</h2>${state.activeHasMore ? '<button id="more-active">Load more active</button>' : ''}</div>
-      <table><thead><tr><th>ID</th><th>Track</th><th>Status</th><th>Codec</th><th>Progress</th><th></th></tr></thead><tbody id="active-body">${jobsTable(active, 'No active jobs')}</tbody></table>
+      <div class="panel-heading"><h2>Active jobs</h2><div class="row">${state.activeHasMore ? '<button id="more-active">Load more active</button>' : ''}</div></div>
+      <div class="table-shell"><table class="jobs-table"><thead><tr><th>ID</th><th>Track</th><th>Status</th><th>Codec</th><th>Progress</th><th></th></tr></thead><tbody id="active-body">${jobsTable(active, 'No active jobs')}</tbody></table></div>
     </section>
     <section class="panel mt">
-      <div class="row"><h2 class="grow">Terminal history</h2><button id="load-history">${state.historyLoaded ? 'Reload history' : 'Load history'}</button>${state.historyHasMore ? '<button id="more-history">Load older</button>' : ''}</div>
-      <table><thead><tr><th>ID</th><th>Track</th><th>Status</th><th>Codec</th><th>Progress</th><th></th></tr></thead><tbody id="history-body">${jobsTable(state.history.length ? state.history : terminal, state.historyLoaded ? 'No terminal history' : 'Recent terminal jobs appear here')}</tbody></table>
+      <div class="panel-heading"><h2>Terminal history</h2><div class="row"><button id="load-history">${state.historyLoaded ? 'Reload history' : 'Load history'}</button>${state.historyHasMore ? '<button id="more-history">Load older</button>' : ''}</div></div>
+      <div class="table-shell"><table class="jobs-table"><thead><tr><th>ID</th><th>Track</th><th>Status</th><th>Codec</th><th>Progress</th><th></th></tr></thead><tbody id="history-body">${jobsTable(state.history.length ? state.history : terminal, state.historyLoaded ? 'No terminal history' : 'Recent terminal jobs appear here')}</tbody></table></div>
     </section>
     <section class="panel mt"><h2>Log</h2><div class="log">${state.log.map(line => `<div>${esc(line)}</div>`).join('')}</div></section>`;
 
@@ -500,7 +513,7 @@ async function loadStats() {
       const cards = document.querySelector('.grid.cards');
       if (cards) {
         const snapshot = state.snapshot || {};
-        cards.innerHTML = `${countCards(snapshot.counts || {})}${statsCards()}`;
+        cards.innerHTML = summaryCards(snapshot.counts || {});
       }
     }
   } catch {}
