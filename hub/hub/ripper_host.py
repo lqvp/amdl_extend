@@ -980,11 +980,16 @@ class RipperHost:
         if task is None:
             return None
 
-        done = int(getattr(task, "decrypted_bytes", 0) or 0)
+        downloaded = int(getattr(task, "downloaded_bytes", 0) or 0)
+        decrypted = int(getattr(task, "decrypted_bytes", 0) or 0)
+        done = downloaded or decrypted
+        total_raw = getattr(task, "total_bytes", 0) or 0
         m3u8 = getattr(task, "m3u8Info", None)
-        total_raw = getattr(m3u8, "range_length", None) if m3u8 is not None else None
+        if not total_raw and m3u8 is not None:
+            total_raw = getattr(m3u8, "range_length", 0) or 0
         total = int(total_raw) if isinstance(total_raw, int) and total_raw > 0 else None
-        fraction = (done / total) if total else None
+        fraction_raw = getattr(task, "progress", None)
+        fraction = fraction_raw if isinstance(fraction_raw, int | float) else ((done / total) if total else None)
         return Progress(
             bytes_done=done, bytes_total=total, fraction=fraction, adam_id=leaf.adam_id
         )

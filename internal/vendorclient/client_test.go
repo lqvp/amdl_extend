@@ -53,10 +53,29 @@ func TestEventsDecodesNDJSON(t *testing.T) {
 	}
 	first := <-events
 	second := <-events
-	if first.Type != "progress" || first.BytesDone != 1 || second.Type != "terminal" || second.Status != "done" {
+	if first.Type != "progress" || first.BytesDone != 1 || !first.HasBytesTotal() || !first.HasFraction() || second.Type != "terminal" || second.Status != "done" {
 		t.Fatalf("events=%#v %#v", first, second)
 	}
 	if err := <-errs; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestEventsPreservesUnknownProgressAsSentinels(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("{\"type\":\"progress\",\"rip_id\":\"r1\",\"adam_id\":\"a1\",\"bytes_done\":1,\"bytes_total\":null,\"fraction\":null}\n"))
+		_, _ = w.Write([]byte("{\"type\":\"terminal\",\"rip_id\":\"r1\",\"adam_id\":\"a1\",\"status\":\"done\"}\n"))
+	}))
+	defer server.Close()
+	client := New(server.URL, server.Client())
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	events, _, err := client.Events(ctx, "r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := <-events
+	if first.HasBytesTotal() || first.HasFraction() {
+		t.Fatalf("unknown progress became zero: %#v", first)
 	}
 }

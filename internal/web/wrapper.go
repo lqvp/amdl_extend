@@ -386,7 +386,11 @@ func (server *Server) wrapperLanes(writer http.ResponseWriter, request *http.Req
 	for index, lane := range pool.Lanes() {
 		lanes = append(lanes, laneEntry(pool, index, lane, verdicts[index]))
 	}
-	writeJSON(writer, 200, map[string]any{"ripping": 0, "lanes": lanes})
+	ripping := 0
+	if server.deps.PoolStatus != nil {
+		ripping, _ = server.deps.PoolStatus()
+	}
+	writeJSON(writer, 200, map[string]any{"ripping": ripping, "lanes": lanes})
 }
 
 func (server *Server) laneLifecycle(writer http.ResponseWriter, request *http.Request) {
