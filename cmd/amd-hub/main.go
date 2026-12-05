@@ -159,9 +159,10 @@ func run() int {
 		return cachedLanguage
 	}
 
-	scanCache := library.NewScanCache(settings.LibraryRoots)
+	uiScanCache := library.NewScanCache(settings.LibraryRoots)
+	schedulerScanCache := library.NewScanCache(settings.LibraryRoots)
 	duplicateCheck := func(ctx context.Context, leaf jobs.Leaf) (string, bool, error) {
-		scan, err := scanCache.Current(ctx)
+		scan, err := schedulerScanCache.Current(ctx)
 		if err != nil {
 			return "", false, err
 		}
@@ -214,7 +215,7 @@ func run() int {
 					publishLog("wrapper problem: " + problem)
 				}
 			},
-			QueueIdle: scanCache.Invalidate,
+			QueueIdle: schedulerScanCache.Invalidate,
 		},
 	})
 	if recovered, err := store.RecoverInterrupted(); err == nil && recovered > 0 {
@@ -242,7 +243,7 @@ func run() int {
 			Catalog: adapterClient, DefaultLanguage: defaultLanguage,
 			RememberLeaves: jobScheduler.RememberLeaves, SetPaused: jobScheduler.SetPaused, PublishJob: publishJob,
 			Events: broker, RecentLog: recentLog,
-			LibraryCurrent: scanCache.Current, LibraryRefresh: scanCache.Refresh, LibrarySnapshot: scanCache.Snapshot,
+			LibraryCurrent: uiScanCache.Current, LibraryRefresh: uiScanCache.Refresh, LibrarySnapshot: uiScanCache.Snapshot,
 			PoolStatus: jobScheduler.PoolStatus,
 			LaneStatus: func() (int, int) {
 				running := 0
