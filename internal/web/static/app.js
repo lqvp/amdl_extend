@@ -95,9 +95,11 @@ function statsCards() {
 }
 
 function progressText(job) {
-  const progress = job.progress || 0;
-  const parts = [`${Math.round(progress * 100)}%`];
+  const hasProgress = typeof job.progress === 'number' && Number.isFinite(job.progress);
+  const progress = hasProgress ? job.progress : 0;
+  const parts = [hasProgress ? `${Math.round(progress * 100)}%` : 'progress unknown'];
   if (job.bytes_total) parts.push(`${bytes(job.bytes_done || 0)} / ${bytes(job.bytes_total)}`);
+  else if (job.bytes_done) parts.push(`${bytes(job.bytes_done)} downloaded`);
   if (job.status === 'running' && progress > 0.01 && job.started_at) {
     const elapsed = Date.now() - Date.parse(job.started_at);
     if (Number.isFinite(elapsed) && elapsed > 0) {
@@ -111,12 +113,14 @@ function progressText(job) {
 function jobRow(job) {
   const active = activeStatuses.has(job.status);
   const terminal = !active;
+  const hasProgress = typeof job.progress === 'number' && Number.isFinite(job.progress);
+  const showProgressBar = hasProgress || job.status === 'running';
   return `<tr id="job-${job.id}" class="${esc(job.status)}">
     <td>${job.id}</td>
     <td><b>${esc(job.title || job.adam_id || job.url)}</b><div class="muted small">${esc(job.url)}</div></td>
     <td>${esc(job.status)}${job.skip_reason ? `<div class="warn small">${esc(job.skip_reason)}</div>` : ''}${job.error ? `<div class="bad small">${esc(job.error)}</div>` : ''}</td>
     <td>${esc(job.codec)}</td>
-    <td><progress max="1" value="${job.progress || 0}"></progress><div class="muted small">${progressText(job)}</div></td>
+    <td>${showProgressBar ? `<progress max="1" ${hasProgress ? `value="${job.progress}"` : ''}></progress>` : '<span class="muted">—</span>'}<div class="muted small">${progressText(job)}</div></td>
     <td class="actions">
       ${terminal ? `<button data-retry="${job.id}">Retry</button>` : ''}
       ${job.status === 'queued' || job.status === 'waiting' ? `<button data-cancel="${job.id}">Cancel</button><button data-cancel-batch="${esc(job.url)}">Cancel batch</button>` : ''}
@@ -154,7 +158,7 @@ function renderQueue() {
   const terminal = jobs.filter(job => !activeStatuses.has(job.status));
   document.getElementById('main').innerHTML = `
     <section class="grid cards">${countCards(counts)}${statsCards()}</section>
-    <section class="panel stack" style="margin-top:1rem">
+    <section class="panel stack mt">
       <h2>Add downloads</h2>
       <form id="add-form" class="stack">
         <textarea id="urls" placeholder="Apple Music URLs, one per line"></textarea>
@@ -178,15 +182,15 @@ function renderQueue() {
         <div class="muted" id="enqueue-result"></div>
       </form>
     </section>
-    <section class="panel" style="margin-top:1rem">
+    <section class="panel mt">
       <div class="row"><h2 class="grow">Active jobs</h2>${state.activeHasMore ? '<button id="more-active">Load more active</button>' : ''}</div>
       <table><thead><tr><th>ID</th><th>Track</th><th>Status</th><th>Codec</th><th>Progress</th><th></th></tr></thead><tbody id="active-body">${jobsTable(active, 'No active jobs')}</tbody></table>
     </section>
-    <section class="panel" style="margin-top:1rem">
+    <section class="panel mt">
       <div class="row"><h2 class="grow">Terminal history</h2><button id="load-history">${state.historyLoaded ? 'Reload history' : 'Load history'}</button>${state.historyHasMore ? '<button id="more-history">Load older</button>' : ''}</div>
       <table><thead><tr><th>ID</th><th>Track</th><th>Status</th><th>Codec</th><th>Progress</th><th></th></tr></thead><tbody id="history-body">${jobsTable(state.history.length ? state.history : terminal, state.historyLoaded ? 'No terminal history' : 'Recent terminal jobs appear here')}</tbody></table>
     </section>
-    <section class="panel" style="margin-top:1rem"><h2>Log</h2><div class="log">${state.log.map(line => `<div>${esc(line)}</div>`).join('')}</div></section>`;
+    <section class="panel mt"><h2>Log</h2><div class="log">${state.log.map(line => `<div>${esc(line)}</div>`).join('')}</div></section>`;
 
   restoreAddForm();
   document.getElementById('add-form').onsubmit = submitJobs;
@@ -303,7 +307,7 @@ async function renderLibrary() {
           ${(albums.albums || []).map(album => `<tr><td>${esc(album.artist)}</td><td>${esc(album.name)}</td><td>${album.tracks}</td><td class="small">${esc(album.path)}</td></tr>`).join('')}
         </tbody></table></div>
       </section>
-      <section class="panel" style="margin-top:1rem">
+      <section class="panel mt">
         <h2>Duplicate candidates (${duplicates.candidate_count})</h2>
         <p class="muted small">${esc(duplicates.warning)}</p>
         <table><tbody>${(duplicates.candidates || []).map(candidate => `<tr><td>${esc(candidate.album_name)}</td><td>${esc(candidate.track_name)}</td><td>${(candidate.directories || []).map(directory => `<div class="small">${esc(directory.path)}</div>`).join('')}</td></tr>`).join('')}</tbody></table>
@@ -345,7 +349,7 @@ async function renderWrapper() {
         <form id="login" class="row"><input id="user" autocomplete="username" placeholder="Apple ID"><input id="pass" type="password" autocomplete="current-password" placeholder="Password"><button>Log in lane 0</button></form>
         <form id="twofa" class="row"><input id="code" inputmode="numeric" placeholder="2FA code"><button>Submit lane 0 2FA</button></form>
       </section>
-      <section class="panel" style="margin-top:1rem"><h2>Lanes</h2>${laneHtml}</section>`;
+      <section class="panel mt"><h2>Lanes</h2>${laneHtml}</section>`;
 
     document.getElementById('wstart').onclick = () => post('/api/wrapper/start').then(renderWrapper).catch(showError);
     document.getElementById('wstop').onclick = () => post('/api/wrapper/stop').then(renderWrapper).catch(showError);

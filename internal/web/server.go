@@ -2,7 +2,7 @@ package web
 
 import (
 	"context"
-	_ "embed"
+	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -114,6 +114,7 @@ func (server *Server) routes() {
 	server.mux.HandleFunc("GET /wrapper", server.queuePage)
 	server.mux.HandleFunc("GET /static/app.css", server.staticCSS)
 	server.mux.HandleFunc("GET /static/app.js", server.staticJS)
+	server.mux.HandleFunc("GET /static/fonts/{name}", server.staticFont)
 	server.mux.HandleFunc("GET /static/", server.requireAuth(http.NotFoundHandler()))
 }
 
@@ -271,6 +272,9 @@ var embeddedCSS string
 //go:embed static/app.js
 var embeddedJS string
 
+//go:embed static/fonts
+var embeddedFonts embed.FS
+
 func (server *Server) staticCSS(writer http.ResponseWriter, request *http.Request) {
 	writer.Header().Set("Content-Type", "text/css; charset=utf-8")
 	writer.Header().Set("Cache-Control", "no-cache")
@@ -281,4 +285,20 @@ func (server *Server) staticJS(writer http.ResponseWriter, request *http.Request
 	writer.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 	writer.Header().Set("Cache-Control", "no-cache")
 	fmt.Fprint(writer, embeddedJS)
+}
+
+func (server *Server) staticFont(writer http.ResponseWriter, request *http.Request) {
+	name := request.PathValue("name")
+	if name == "" || strings.Contains(name, "/") || strings.Contains(name, "..") {
+		http.NotFound(writer, request)
+		return
+	}
+	data, err := embeddedFonts.ReadFile("static/fonts/" + name)
+	if err != nil {
+		http.NotFound(writer, request)
+		return
+	}
+	writer.Header().Set("Content-Type", "font/woff2")
+	writer.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	_, _ = writer.Write(data)
 }
