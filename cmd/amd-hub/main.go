@@ -28,6 +28,8 @@ func main() {
 		Addr:              net.JoinHostPort(settings.Bind, strconv.Itoa(settings.Port)),
 		Handler:           newMux(),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	errorsCh := make(chan error, 1)
