@@ -132,6 +132,12 @@ func New(options Options) *Scheduler {
 	}
 }
 
+func (scheduler *Scheduler) PoolStatus() (running, limit int) {
+	scheduler.mu.Lock()
+	defer scheduler.mu.Unlock()
+	return len(scheduler.inFlight), scheduler.concurrency
+}
+
 func (scheduler *Scheduler) SetPaused(paused bool) {
 	scheduler.mu.Lock()
 	scheduler.paused = paused

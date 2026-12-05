@@ -242,6 +242,17 @@ func run() int {
 			Catalog: adapterClient, DefaultLanguage: defaultLanguage,
 			RememberLeaves: jobScheduler.RememberLeaves, SetPaused: jobScheduler.SetPaused, PublishJob: publishJob,
 			Events: broker, RecentLog: recentLog,
+			LibraryCurrent: scanCache.Current, LibraryRefresh: scanCache.Refresh, LibrarySnapshot: scanCache.Snapshot,
+			PoolStatus: jobScheduler.PoolStatus,
+			LaneStatus: func() (int, int) {
+				running := 0
+				for _, lane := range wrapperPool.Lanes() {
+					if lane.Running() {
+						running++
+					}
+				}
+				return running, len(wrapperPool.Lanes())
+			},
 			PublishBatch: func(url string, created, deduplicated []int64) {
 				_ = broker.Publish("jobs", map[string]any{"kind": "batch", "url": url, "created": created, "deduplicated": deduplicated})
 			},

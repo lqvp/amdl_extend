@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"github.com/lqvp/amdl_extend/internal/config"
 	"github.com/lqvp/amdl_extend/internal/events"
 	"github.com/lqvp/amdl_extend/internal/jobs"
+	"github.com/lqvp/amdl_extend/internal/library"
 	"github.com/lqvp/amdl_extend/internal/resolver"
 )
 
@@ -25,6 +27,11 @@ type Dependencies struct {
 	PublishJob      func(jobID int64)
 	Events          *events.Broker
 	RecentLog       *events.RecentLog
+	LibraryCurrent  func(ctx context.Context) (*library.LibraryScan, error)
+	LibraryRefresh  func(ctx context.Context) (*library.LibraryScan, error)
+	LibrarySnapshot func() *library.LibraryScan
+	PoolStatus      func() (running, limit int)
+	LaneStatus      func() (running, total int)
 }
 
 type Server struct {
@@ -69,6 +76,11 @@ func (server *Server) routes() {
 	server.mux.HandleFunc("POST /api/jobs/requeue", server.requireAuth(http.HandlerFunc(server.requeueJobs)))
 	server.mux.HandleFunc("GET /api/jobs/export", server.requireAuth(http.HandlerFunc(server.exportJobs)))
 	server.mux.HandleFunc("GET /api/jobs/ws", server.streamJobs)
+	server.mux.HandleFunc("GET /api/stats", server.requireAuth(http.HandlerFunc(server.statsAPI)))
+	server.mux.HandleFunc("GET /api/library/albums", server.requireAuth(http.HandlerFunc(server.libraryAlbums)))
+	server.mux.HandleFunc("GET /api/library/artists", server.requireAuth(http.HandlerFunc(server.libraryArtists)))
+	server.mux.HandleFunc("POST /api/library/scan", server.requireAuth(http.HandlerFunc(server.libraryScan)))
+	server.mux.HandleFunc("GET /api/library/duplicates", server.requireAuth(http.HandlerFunc(server.libraryDuplicates)))
 	server.mux.HandleFunc("POST /api/jobs/cancel", server.requireAuth(http.HandlerFunc(server.cancelJobs)))
 	server.mux.HandleFunc("DELETE /api/jobs/finished", server.requireAuth(http.HandlerFunc(server.deleteFinishedJobs)))
 	server.mux.HandleFunc("DELETE /api/jobs/pending", server.requireAuth(http.HandlerFunc(server.deletePendingJobs)))
