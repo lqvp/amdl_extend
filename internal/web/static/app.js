@@ -1,33 +1,442 @@
-const initialTab=['queue','library','wrapper'].includes(location.pathname.slice(1))?location.pathname.slice(1):'queue';const state={tab:initialTab,snapshot:null,jobs:new Map(),log:[],seq:0,ws:null,addForm:{urls:'',codec:'alac',language:'',force:false}};
-const app=document.getElementById('app');
-const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-async function api(path,opts={}){
-  if(opts.body&&!opts.headers)opts.headers={'Content-Type':'application/json'};
-  const r=await fetch(path,{credentials:'same-origin',...opts});
-  if(r.status===401){location.href='/login';throw new Error('unauthorized')}
-  const text=await r.text();let data=null;try{data=text?JSON.parse(text):null}catch{data=text}
-  if(!r.ok)throw new Error(data&&data.detail||r.statusText);
+const initialTab = ['queue', 'library', 'wrapper'].includes(location.pathname.slice(1)) ? location.pathname.slice(1) : 'queue';
+const state = {
+  tab: initialTab,
+  snapshot: null,
+  jobs: new Map(),
+  log: [],
+  seq: 0,
+  ws: null,
+  stats: null,
+  addForm: {urls: '', codec: 'alac', language: '', force: false},
+  activeHasMore: false,
+  activeAfterId: '',
+  history: [],
+  historyHasMore: false,
+  historyBeforeId: '',
+  historyLoaded: false,
+};
+
+const app = document.getElementById('app');
+const activeStatuses = new Set(['queued', 'waiting', 'running']);
+const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[char]));
+const number = value => new Intl.NumberFormat().format(value || 0);
+const bytes = value => {
+  if (value == null) return 'unknown';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let size = Number(value), unit = 0;
+  while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit++; }
+  return `${size.toFixed(size >= 10 || unit === 0 ? 0 : 1)} ${units[unit]}`;
+};
+
+async function api(path, options = {}) {
+  if (options.body && !options.headers) options.headers = {'Content-Type': 'application/json'};
+  const response = await fetch(path, {credentials: 'same-origin', ...options});
+  if (response.status === 401) {
+    location.href = '/login';
+    throw new Error('unauthorized');
+  }
+  const text = await response.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  if (!response.ok) throw new Error((data && data.detail) || response.statusText);
   return data;
 }
-function post(path,body){return api(path,{method:'POST',body:body==null?null:JSON.stringify(body)})}
-function del(path){return api(path,{method:'DELETE'})}
-function renderShell(){app.innerHTML=`<header class="bar"><a class="brand" href="/">amd-hub</a><nav class="tabs"><button data-tab="queue">Queue</button><button data-tab="library">Library</button><button data-tab="wrapper">Wrapper</button></nav><form class="logout" method="post" action="/logout"><button>Log out</button></form></header><div id="health"></div><main class="wrap" id="main"></main>`;for(const b of app.querySelectorAll('[data-tab]'))b.onclick=()=>{state.tab=b.dataset.tab;render()};render()}
-function render(){for(const b of app.querySelectorAll('[data-tab]'))b.classList.toggle('active',b.dataset.tab===state.tab);if(state.tab==='library')renderLibrary();else if(state.tab==='wrapper')renderWrapper();else renderQueue()}
-function countsHtml(c){return Object.entries(c||{}).filter(([k,v])=>k!=='total'&&v).map(([k,v])=>`<div class="card"><span class="muted">${esc(k)}</span><b>${v}</b></div>`).join('')}
-function jobRows(){return [...state.jobs.values()].sort((a,b)=>a.id-b.id).map(j=>`<tr class="${esc(j.status)}"><td>${j.id}</td><td><b>${esc(j.title||j.adam_id||j.url)}</b><div class="muted small">${esc(j.url)}</div></td><td>${esc(j.status)}${j.skip_reason?`<div class="warn small">${esc(j.skip_reason)}</div>`:''}${j.error?`<div class="bad small">${esc(j.error)}</div>`:''}</td><td>${esc(j.codec)}</td><td><progress max="1" value="${j.progress||0}"></progress><div class="muted small">${Math.round((j.progress||0)*100)}%</div></td><td class="actions">${j.status==='failed'||j.status==='cancelled'?`<button data-retry="${j.id}">Retry</button>`:''}${j.status==='queued'||j.status==='waiting'?`<button data-cancel="${j.id}">Cancel</button>`:''}</td></tr>`).join('')}
-function renderQueue(){const snap=state.snapshot||{},counts=snap.counts||{};document.getElementById('main').innerHTML=`<section class="grid cards">${countsHtml(counts)||'<div class="card"><span class="muted">queue</span><b>0</b></div>'}</section><section class="panel stack" style="margin-top:1rem"><h2>Add downloads</h2><form id="add-form" class="stack"><textarea id="urls" placeholder="Apple Music URLs, one per line"></textarea><div class="row"><select id="codec"><option>alac</option><option>aac</option><option>aac-legacy</option><option>ec3</option><option>ac3</option><option>aac-binaural</option><option>aac-downmix</option></select><input id="language" placeholder="language" size="8"><label><input id="force" type="checkbox"> force</label><button class="primary">Queue</button><button type="button" id="pause">${snap.queue_paused?'Resume queue':'Pause queue'}</button><button type="button" id="clearf">Clear finished</button><button type="button" id="clearp">Clear pending</button></div><div class="muted" id="enqueue-result"></div></form></section><section class="panel" style="margin-top:1rem"><h2>Jobs</h2><table><thead><tr><th>ID</th><th>Track</th><th>Status</th><th>Codec</th><th>Progress</th><th></th></tr></thead><tbody>${jobRows()||'<tr><td colspan="6" class="muted">No jobs</td></tr>'}</tbody></table></section><section class="panel" style="margin-top:1rem"><h2>Log</h2><div class="log">${state.log.map(x=>esc(x)).join('\n')}</div></section>`;
-document.getElementById('urls').value=state.addForm.urls;document.getElementById('codec').value=state.addForm.codec;document.getElementById('language').value=state.addForm.language;document.getElementById('force').checked=state.addForm.force;for(const el of [document.getElementById('urls'),document.getElementById('codec'),document.getElementById('language'),document.getElementById('force')])el.oninput=()=>{state.addForm={urls:document.getElementById('urls').value,codec:document.getElementById('codec').value,language:document.getElementById('language').value,force:document.getElementById('force').checked}};
-document.getElementById('add-form').onsubmit=async e=>{e.preventDefault();const codecInput=document.getElementById('codec'),languageInput=document.getElementById('language'),forceInput=document.getElementById('force'),urls=state.addForm.urls.split('\n').map(x=>x.trim()).filter(Boolean);try{const r=await post('/api/jobs',{urls,codec:codecInput.value,language:languageInput.value,force:forceInput.checked}),problems=r.problems||[];state.addForm.urls=problems.length?[...new Set(problems.map(p=>p.url).filter(Boolean))].join('\n'):'';document.getElementById('enqueue-result').textContent=`created ${r.created?.length||0}, deduplicated ${r.deduplicated?.length||0}, rejected ${r.rejected?.length||0}${problems.length?`; ${problems.length} problem URL(s) kept below`:''}`;renderQueue()}catch(x){alert(x.message)}};
-document.getElementById('pause').onclick=()=>post(snap.queue_paused?'/api/jobs/resume':'/api/jobs/pause').then(loadSnapshot).catch(x=>alert(x.message));
-document.getElementById('clearf').onclick=()=>del('/api/jobs/finished').then(loadSnapshot).catch(x=>alert(x.message));
-document.getElementById('clearp').onclick=()=>del('/api/jobs/pending').then(loadSnapshot).catch(x=>alert(x.message));
-for(const b of document.querySelectorAll('[data-retry]'))b.onclick=()=>post(`/api/jobs/${b.dataset.retry}/retry`).catch(x=>alert(x.message));
-for(const b of document.querySelectorAll('[data-cancel]'))b.onclick=()=>del(`/api/jobs/${b.dataset.cancel}`).catch(x=>alert(x.message));}
-async function renderLibrary(){const main=document.getElementById('main');main.innerHTML='<div class="panel">Loading library…</div>';try{const q=sessionStorage.getItem('libq')||'';const [albums,dups]=await Promise.all([api('/api/library/albums?q='+encodeURIComponent(q)),api('/api/library/duplicates')]);main.innerHTML=`<section class="panel stack"><div class="row"><input id="libq" class="grow" placeholder="Search artist, album or path" value="${esc(q)}"><button id="scan">Rescan</button></div><div class="muted">${albums.total_albums} albums · ${albums.degraded_roots?.length||0} degraded roots</div><div class="albums"><table><thead><tr><th>Artist</th><th>Album</th><th>Tracks</th><th>Path</th></tr></thead><tbody>${albums.albums.map(a=>`<tr><td>${esc(a.artist)}</td><td>${esc(a.name)}</td><td>${a.tracks}</td><td class="small">${esc(a.path)}</td></tr>`).join('')}</tbody></table></div></section><section class="panel" style="margin-top:1rem"><h2>Duplicate candidates (${dups.candidate_count})</h2><p class="muted small">${esc(dups.warning)}</p><table><tbody>${dups.candidates.map(c=>`<tr><td>${esc(c.album_name)}</td><td>${esc(c.track_name)}</td><td>${(c.directories||[]).map(d=>`<div class="small">${esc(d.path)}</div>`).join('')}</td></tr>`).join('')}</tbody></table></section>`;const input=document.getElementById('libq');input.oninput=()=>{sessionStorage.setItem('libq',input.value);clearTimeout(input.t);input.t=setTimeout(renderLibrary,300)};document.getElementById('scan').onclick=async()=>{await post('/api/library/scan');renderLibrary()}}catch(e){main.innerHTML=`<div class="panel bad">${esc(e.message)}</div>`}}
-async function renderWrapper(){const main=document.getElementById('main');main.innerHTML='<div class="panel">Loading wrapper…</div>';try{const [status,lanes]=await Promise.all([api('/api/status'),api('/api/wrapper/lanes')]);const w=status.wrapper;const laneHtml=lanes.lanes.map(l=>`<div class="lane"><div><b>${esc(l.id)}</b> <span class="pill">${l.ready?'ready':esc(l.problem||'not ready')}</span></div><div class="muted small">port ${l.port} · device ${esc(l.device_id||'default')} ${l.reason?`· ${esc(l.reason)}`:''}</div>${l.detail?`<div class="warn small">${esc(l.detail)}</div>`:''}<div class="row"><button data-lane-action="start" data-lane="${l.index}">Start</button><button data-lane-action="stop" data-lane="${l.index}">Stop</button><button data-lane-action="restart" data-lane="${l.index}">Restart</button></div><form class="row" data-lane-form="${l.index}"><input name="username" autocomplete="username" placeholder="Apple ID"><input name="password" type="password" autocomplete="current-password" placeholder="Password"><button>Log in</button></form></div>`).join('');main.innerHTML=`<section class="panel stack"><div class="row"><h2 class="grow">Wrapper</h2><button id="wstart">Start all</button><button id="wstop">Stop all</button><button id="wrestart">Restart all</button></div><div>${w.ready?'<span class="ok">ready</span>':`<span class="warn">${esc(w.problem||'not ready')}</span>`} <span class="muted">${esc((w.regions||[]).join(', '))}</span></div>${w.detail?`<div class="warn">${esc(w.detail)}</div>`:''}<div class="muted">pool ${status.pool.ripping}/${status.pool.limit} · queue paused: ${status.queue_paused?'yes':'no'}</div><form id="login" class="row"><input id="user" placeholder="Apple ID"><input id="pass" type="password" placeholder="Password"><button>Log in lane 0</button></form><form id="twofa" class="row"><input id="code" placeholder="2FA code"><button>Submit lane 0 2FA</button></form></section><section class="panel" style="margin-top:1rem"><h2>Lanes</h2>${laneHtml}</section>`;wstart.onclick=()=>post('/api/wrapper/start').then(renderWrapper).catch(x=>alert(x.message));wstop.onclick=()=>post('/api/wrapper/stop').then(renderWrapper).catch(x=>alert(x.message));wrestart.onclick=()=>post('/api/wrapper/restart').then(renderWrapper).catch(x=>alert(x.message));login.onsubmit=async e=>{e.preventDefault();if(!user.value.trim()||!pass.value){alert('Apple ID and password are required');return}try{const r=await post('/api/wrapper/login',{username:user.value,password:pass.value});alert(r.challenge_id?'2FA required':'login finished');renderWrapper()}catch(x){alert(x.message)}};twofa.onsubmit=async e=>{e.preventDefault();try{await post('/api/wrapper/login/2fa',{code:code.value});renderWrapper()}catch(x){alert(x.message)}};for(const b of document.querySelectorAll('[data-lane-action]'))b.onclick=()=>post(`/api/wrapper/lanes/${b.dataset.lane}/${b.dataset.laneAction}`).then(renderWrapper).catch(x=>alert(x.message));for(const form of document.querySelectorAll('[data-lane-form]'))form.onsubmit=async e=>{e.preventDefault();const lane=form.dataset.laneForm,data=new FormData(form);if(!String(data.get('username')||'').trim()||!data.get('password')){alert('Apple ID and password are required');return}try{const r=await post(`/api/wrapper/lanes/${lane}/login`,{username:data.get('username'),password:data.get('password')});if(r.challenge_id){const code=prompt('2FA code');if(code)await post(`/api/wrapper/lanes/${lane}/login/2fa`,{code})}renderWrapper()}catch(x){alert(x.message)}}}catch(e){main.innerHTML=`<div class="panel bad">${esc(e.message)}</div>`}}
-function applySnapshot(s){state.snapshot=s;state.jobs.clear();for(const j of s.jobs||[])state.jobs.set(j.id,j);const logLines=Array.isArray(s.log)?s.log:(s.log?.lines||[]);state.log=logLines.map(x=>x.line||x);if(state.tab==='queue')render()}
-function applyFrame(f){if(f.kind==='job'&&f.job)state.jobs.set(f.job.id,f.job);if(f.kind==='deleted')for(const id of f.ids||[])state.jobs.delete(id);if(f.kind==='log'){state.log.push(f.line);state.seq=f.seq||state.seq;if(state.log.length>200)state.log.shift()}if(f.kind==='queue-control'&&state.snapshot)state.snapshot.queue_paused=f.paused;if(f.kind==='batch')loadSnapshot(false);if(state.tab==='queue')render()}
-function connect(){const proto=location.protocol==='https:'?'wss':'ws';state.ws=new WebSocket(`${proto}://${location.host}/api/jobs/ws`);state.ws.onmessage=e=>{const f=JSON.parse(e.data);if(f.kind==='snapshot')applySnapshot(f);else if(f.kind!=='heartbeat')applyFrame(f)};state.ws.onclose=()=>setTimeout(connect,2000)}
-async function loadSnapshot(renderIt=true){try{const s=await api('/api/jobs');s.kind='snapshot';s.queue_paused=state.snapshot?.queue_paused;s.log=state.log.map(line=>({line}));applySnapshot(s)}catch{}}
-async function health(){try{const s=await api('/api/status');const el=document.getElementById('health');el.innerHTML=s.wrapper.ready?'':`<div class="banner">${esc(s.wrapper.detail||'wrapper is not ready')}</div>`}catch{}}
-renderShell();connect();loadSnapshot();health();setInterval(health,10000);
+const post = (path, body) => api(path, {method: 'POST', body: body == null ? null : JSON.stringify(body)});
+const del = path => api(path, {method: 'DELETE'});
+
+function renderShell() {
+  app.innerHTML = `
+    <header class="bar">
+      <a class="brand" href="/">amd-hub</a>
+      <nav class="tabs">
+        <button data-tab="queue">Queue</button>
+        <button data-tab="library">Library</button>
+        <button data-tab="wrapper">Wrapper</button>
+      </nav>
+      <form class="logout" method="post" action="/logout"><button>Log out</button></form>
+    </header>
+    <div id="health"></div>
+    <main class="wrap" id="main"></main>`;
+  for (const button of app.querySelectorAll('[data-tab]')) {
+    button.onclick = () => {
+      state.tab = button.dataset.tab;
+      history.replaceState(null, '', state.tab === 'queue' ? '/queue' : `/${state.tab}`);
+      render();
+    };
+  }
+  render();
+}
+
+function render() {
+  for (const button of app.querySelectorAll('[data-tab]')) button.classList.toggle('active', button.dataset.tab === state.tab);
+  if (state.tab === 'library') renderLibrary();
+  else if (state.tab === 'wrapper') renderWrapper();
+  else renderQueue();
+}
+
+function countCards(counts) {
+  const cards = Object.entries(counts || {})
+    .filter(([name, count]) => name !== 'total' && count)
+    .map(([name, count]) => `<div class="card"><span class="muted">${esc(name)}</span><b>${number(count)}</b></div>`);
+  return cards.join('') || '<div class="card"><span class="muted">queue</span><b>0</b></div>';
+}
+
+function statsCards() {
+  if (!state.stats) return '';
+  const disk = state.stats.disk;
+  const throughput = state.stats.throughput || {};
+  const library = state.stats.library || {};
+  return `
+    <div class="card"><span class="muted">done / 5 min</span><b>${number(throughput.done_5m)}</b></div>
+    <div class="card"><span class="muted">processed / 5 min</span><b>${number(throughput.processed_5m)}</b></div>
+    <div class="card"><span class="muted">disk free</span><b>${disk ? bytes(disk.free) : 'unknown'}</b></div>
+    <div class="card"><span class="muted">library</span><b>${library.scanning ? 'scanning' : number(library.albums)}</b></div>`;
+}
+
+function progressText(job) {
+  const progress = job.progress || 0;
+  const parts = [`${Math.round(progress * 100)}%`];
+  if (job.bytes_total) parts.push(`${bytes(job.bytes_done || 0)} / ${bytes(job.bytes_total)}`);
+  if (job.status === 'running' && progress > 0.01 && job.started_at) {
+    const elapsed = Date.now() - Date.parse(job.started_at);
+    if (Number.isFinite(elapsed) && elapsed > 0) {
+      const remaining = elapsed * (1 - progress) / progress;
+      parts.push(`ETA ${Math.max(1, Math.round(remaining / 60000))} min`);
+    }
+  }
+  return parts.join(' · ');
+}
+
+function jobRow(job) {
+  const active = activeStatuses.has(job.status);
+  const terminal = !active;
+  return `<tr class="${esc(job.status)}">
+    <td>${job.id}</td>
+    <td><b>${esc(job.title || job.adam_id || job.url)}</b><div class="muted small">${esc(job.url)}</div></td>
+    <td>${esc(job.status)}${job.skip_reason ? `<div class="warn small">${esc(job.skip_reason)}</div>` : ''}${job.error ? `<div class="bad small">${esc(job.error)}</div>` : ''}</td>
+    <td>${esc(job.codec)}</td>
+    <td><progress max="1" value="${job.progress || 0}"></progress><div class="muted small">${progressText(job)}</div></td>
+    <td class="actions">
+      ${terminal ? `<button data-retry="${job.id}">Retry</button>` : ''}
+      ${job.status === 'queued' || job.status === 'waiting' ? `<button data-cancel="${job.id}">Cancel</button><button data-cancel-batch="${esc(job.url)}">Cancel batch</button>` : ''}
+    </td>
+  </tr>`;
+}
+
+function jobsTable(jobs, emptyText) {
+  if (!jobs.length) return `<tr><td colspan="6" class="muted">${esc(emptyText)}</td></tr>`;
+  return jobs.map(jobRow).join('');
+}
+
+function syncAddForm() {
+  state.addForm = {
+    urls: document.getElementById('urls').value,
+    codec: document.getElementById('codec').value,
+    language: document.getElementById('language').value,
+    force: document.getElementById('force').checked,
+  };
+}
+
+function restoreAddForm() {
+  document.getElementById('urls').value = state.addForm.urls;
+  document.getElementById('codec').value = state.addForm.codec;
+  document.getElementById('language').value = state.addForm.language;
+  document.getElementById('force').checked = state.addForm.force;
+  for (const element of ['urls', 'codec', 'language', 'force'].map(id => document.getElementById(id))) element.oninput = syncAddForm;
+}
+
+function renderQueue() {
+  const snapshot = state.snapshot || {};
+  const counts = snapshot.counts || {};
+  const jobs = [...state.jobs.values()].sort((a, b) => a.id - b.id);
+  const active = jobs.filter(job => activeStatuses.has(job.status));
+  const terminal = jobs.filter(job => !activeStatuses.has(job.status));
+  document.getElementById('main').innerHTML = `
+    <section class="grid cards">${countCards(counts)}${statsCards()}</section>
+    <section class="panel stack" style="margin-top:1rem">
+      <h2>Add downloads</h2>
+      <form id="add-form" class="stack">
+        <textarea id="urls" placeholder="Apple Music URLs, one per line"></textarea>
+        <div class="row">
+          <select id="codec"><option>alac</option><option>aac</option><option>aac-legacy</option><option>ec3</option><option>ac3</option><option>aac-binaural</option><option>aac-downmix</option></select>
+          <input id="language" placeholder="language" size="8">
+          <label><input id="force" type="checkbox"> force</label>
+          <button class="primary">Queue</button>
+          <button type="button" id="pause">${snapshot.queue_paused ? 'Resume queue' : 'Pause queue'}</button>
+          <button type="button" id="requeue-failed">Requeue failed</button>
+          <button type="button" id="clearf">Clear finished</button>
+          <button type="button" id="clearp">Clear pending</button>
+        </div>
+        <div class="row small">
+          Export:
+          <a href="/api/jobs/export?kind=queue&format=csv">queue CSV</a>
+          <a href="/api/jobs/export?kind=queue&format=json">queue JSON</a>
+          <a href="/api/jobs/export?kind=history&format=csv">history CSV</a>
+          <a href="/api/jobs/export?kind=history&format=json">history JSON</a>
+        </div>
+        <div class="muted" id="enqueue-result"></div>
+      </form>
+    </section>
+    <section class="panel" style="margin-top:1rem">
+      <div class="row"><h2 class="grow">Active jobs</h2>${state.activeHasMore ? '<button id="more-active">Load more active</button>' : ''}</div>
+      <table><thead><tr><th>ID</th><th>Track</th><th>Status</th><th>Codec</th><th>Progress</th><th></th></tr></thead><tbody>${jobsTable(active, 'No active jobs')}</tbody></table>
+    </section>
+    <section class="panel" style="margin-top:1rem">
+      <div class="row"><h2 class="grow">Terminal history</h2><button id="load-history">${state.historyLoaded ? 'Reload history' : 'Load history'}</button>${state.historyHasMore ? '<button id="more-history">Load older</button>' : ''}</div>
+      <table><thead><tr><th>ID</th><th>Track</th><th>Status</th><th>Codec</th><th>Progress</th><th></th></tr></thead><tbody>${jobsTable(state.history.length ? state.history : terminal, state.historyLoaded ? 'No terminal history' : 'Recent terminal jobs appear here')}</tbody></table>
+    </section>
+    <section class="panel" style="margin-top:1rem"><h2>Log</h2><div class="log">${state.log.map(esc).join('\n')}</div></section>`;
+
+  restoreAddForm();
+  document.getElementById('add-form').onsubmit = submitJobs;
+  document.getElementById('pause').onclick = () => post(snapshot.queue_paused ? '/api/jobs/resume' : '/api/jobs/pause').then(loadSnapshot).catch(showError);
+  document.getElementById('requeue-failed').onclick = () => post('/api/jobs/requeue', {scope: 'failed'}).then(loadSnapshot).catch(showError);
+  document.getElementById('clearf').onclick = () => del('/api/jobs/finished').then(loadSnapshot).catch(showError);
+  document.getElementById('clearp').onclick = () => del('/api/jobs/pending').then(loadSnapshot).catch(showError);
+  document.getElementById('load-history').onclick = () => loadHistory(true).catch(showError);
+  const moreActive = document.getElementById('more-active');
+  if (moreActive) moreActive.onclick = () => loadMoreActive().catch(showError);
+  const moreHistory = document.getElementById('more-history');
+  if (moreHistory) moreHistory.onclick = () => loadHistory(false).catch(showError);
+  for (const button of document.querySelectorAll('[data-retry]')) button.onclick = () => post(`/api/jobs/${button.dataset.retry}/retry`).catch(showError);
+  for (const button of document.querySelectorAll('[data-cancel]')) button.onclick = () => del(`/api/jobs/${button.dataset.cancel}`).catch(showError);
+  for (const button of document.querySelectorAll('[data-cancel-batch]')) button.onclick = () => post('/api/jobs/cancel', {parent_url: button.dataset.cancelBatch}).then(loadSnapshot).catch(showError);
+}
+
+async function submitJobs(event) {
+  event.preventDefault();
+  syncAddForm();
+  const urls = state.addForm.urls.split('\n').map(value => value.trim()).filter(Boolean);
+  if (!urls.length) return;
+  try {
+    const result = await post('/api/jobs', {urls, codec: state.addForm.codec, language: state.addForm.language, force: state.addForm.force});
+    const problems = result.problems || [];
+    state.addForm.urls = problems.length ? [...new Set(problems.map(problem => problem.url).filter(Boolean))].join('\n') : '';
+    const element = document.getElementById('enqueue-result');
+    if (element) element.textContent = `created ${result.created?.length || 0}, deduplicated ${result.deduplicated?.length || 0}, rejected ${result.rejected?.length || 0}${problems.length ? `; ${problems.length} problem URL(s) kept below` : ''}`;
+    renderQueue();
+  } catch (error) {
+    showError(error);
+  }
+}
+
+function showError(error) {
+  alert(error.message || error);
+}
+
+async function loadMoreActive() {
+  if (!state.activeAfterId) return;
+  const page = await api(`/api/jobs/active?after_id=${encodeURIComponent(state.activeAfterId)}&limit=500`);
+  for (const job of page.jobs || []) state.jobs.set(job.id, job);
+  state.activeHasMore = Boolean(page.has_more);
+  state.activeAfterId = page.after_id || '';
+  renderQueue();
+}
+
+async function loadHistory(reset) {
+  if (reset) {
+    state.history = [];
+    state.historyBeforeId = state.snapshot?.history_before_id || '';
+  }
+  const query = state.historyBeforeId ? `?before_id=${encodeURIComponent(state.historyBeforeId)}&limit=100` : '?limit=100';
+  const page = await api(`/api/jobs/history${query}`);
+  const seen = new Set(state.history.map(job => job.id));
+  for (const job of page.jobs || []) if (!seen.has(job.id)) state.history.push(job);
+  state.history.sort((a, b) => b.id - a.id);
+  state.historyHasMore = Boolean(page.has_more);
+  state.historyBeforeId = page.before_id || '';
+  state.historyLoaded = true;
+  renderQueue();
+}
+
+async function renderLibrary() {
+  const main = document.getElementById('main');
+  main.innerHTML = '<div class="panel">Loading library…</div>';
+  try {
+    const query = sessionStorage.getItem('libq') || '';
+    const [albums, duplicates] = await Promise.all([
+      api(`/api/library/albums?q=${encodeURIComponent(query)}`),
+      api('/api/library/duplicates'),
+    ]);
+    main.innerHTML = `
+      <section class="panel stack">
+        <div class="row"><input id="libq" class="grow" placeholder="Search artist, album or path" value="${esc(query)}"><button id="scan">Rescan</button></div>
+        <div class="muted">${number(albums.total_albums)} albums · ${(albums.degraded_roots || []).length} degraded roots · ${(albums.artists || []).length} artists</div>
+        <div class="albums"><table><thead><tr><th>Artist</th><th>Album</th><th>Tracks</th><th>Path</th></tr></thead><tbody>
+          ${(albums.albums || []).map(album => `<tr><td>${esc(album.artist)}</td><td>${esc(album.name)}</td><td>${album.tracks}</td><td class="small">${esc(album.path)}</td></tr>`).join('')}
+        </tbody></table></div>
+      </section>
+      <section class="panel" style="margin-top:1rem">
+        <h2>Duplicate candidates (${duplicates.candidate_count})</h2>
+        <p class="muted small">${esc(duplicates.warning)}</p>
+        <table><tbody>${(duplicates.candidates || []).map(candidate => `<tr><td>${esc(candidate.album_name)}</td><td>${esc(candidate.track_name)}</td><td>${(candidate.directories || []).map(directory => `<div class="small">${esc(directory.path)}</div>`).join('')}</td></tr>`).join('')}</tbody></table>
+      </section>`;
+    const input = document.getElementById('libq');
+    input.oninput = () => {
+      sessionStorage.setItem('libq', input.value);
+      clearTimeout(input.searchTimer);
+      input.searchTimer = setTimeout(renderLibrary, 300);
+    };
+    document.getElementById('scan').onclick = async () => {
+      await post('/api/library/scan');
+      renderLibrary();
+    };
+  } catch (error) {
+    main.innerHTML = `<div class="panel bad">${esc(error.message)}</div>`;
+  }
+}
+
+async function renderWrapper() {
+  const main = document.getElementById('main');
+  main.innerHTML = '<div class="panel">Loading wrapper…</div>';
+  try {
+    const [status, lanes] = await Promise.all([api('/api/status'), api('/api/wrapper/lanes')]);
+    const wrapper = status.wrapper;
+    const laneHtml = (lanes.lanes || []).map(lane => `<div class="lane">
+      <div><b>${esc(lane.id)}</b> <span class="pill">${lane.ready ? 'ready' : esc(lane.problem || 'not ready')}</span></div>
+      <div class="muted small">port ${lane.port} · device ${esc(lane.device_id || 'default')} ${lane.reason ? `· ${esc(lane.reason)}` : ''}</div>
+      ${lane.detail ? `<div class="warn small">${esc(lane.detail)}</div>` : ''}
+      <div class="row"><button data-lane-action="start" data-lane="${lane.index}">Start</button><button data-lane-action="stop" data-lane="${lane.index}">Stop</button><button data-lane-action="restart" data-lane="${lane.index}">Restart</button></div>
+      <form class="row" data-lane-form="${lane.index}"><input name="username" autocomplete="username" placeholder="Apple ID"><input name="password" type="password" autocomplete="current-password" placeholder="Password"><button>Log in</button></form>
+    </div>`).join('');
+    main.innerHTML = `
+      <section class="panel stack">
+        <div class="row"><h2 class="grow">Wrapper</h2><button id="wstart">Start all</button><button id="wstop">Stop all</button><button id="wrestart">Restart all</button></div>
+        <div>${wrapper.ready ? '<span class="ok">ready</span>' : `<span class="warn">${esc(wrapper.problem || 'not ready')}</span>`} <span class="muted">${esc((wrapper.regions || []).join(', '))}</span></div>
+        ${wrapper.detail ? `<div class="warn">${esc(wrapper.detail)}</div>` : ''}
+        <div class="muted">pool ${status.pool.ripping}/${status.pool.limit} · queue paused: ${status.queue_paused ? 'yes' : 'no'}</div>
+        <form id="login" class="row"><input id="user" autocomplete="username" placeholder="Apple ID"><input id="pass" type="password" autocomplete="current-password" placeholder="Password"><button>Log in lane 0</button></form>
+        <form id="twofa" class="row"><input id="code" inputmode="numeric" placeholder="2FA code"><button>Submit lane 0 2FA</button></form>
+      </section>
+      <section class="panel" style="margin-top:1rem"><h2>Lanes</h2>${laneHtml}</section>`;
+
+    document.getElementById('wstart').onclick = () => post('/api/wrapper/start').then(renderWrapper).catch(showError);
+    document.getElementById('wstop').onclick = () => post('/api/wrapper/stop').then(renderWrapper).catch(showError);
+    document.getElementById('wrestart').onclick = () => post('/api/wrapper/restart').then(renderWrapper).catch(showError);
+    document.getElementById('login').onsubmit = submitLaneZeroLogin;
+    document.getElementById('twofa').onsubmit = async event => {
+      event.preventDefault();
+      try {
+        await post('/api/wrapper/login/2fa', {code: document.getElementById('code').value});
+        renderWrapper();
+      } catch (error) { showError(error); }
+    };
+    for (const button of document.querySelectorAll('[data-lane-action]')) button.onclick = () => post(`/api/wrapper/lanes/${button.dataset.lane}/${button.dataset.laneAction}`).then(renderWrapper).catch(showError);
+    for (const form of document.querySelectorAll('[data-lane-form]')) form.onsubmit = submitLaneLogin;
+  } catch (error) {
+    main.innerHTML = `<div class="panel bad">${esc(error.message)}</div>`;
+  }
+}
+
+async function submitLaneZeroLogin(event) {
+  event.preventDefault();
+  const username = document.getElementById('user').value;
+  const password = document.getElementById('pass').value;
+  if (!username.trim() || !password) {
+    alert('Apple ID and password are required');
+    return;
+  }
+  try {
+    const result = await post('/api/wrapper/login', {username, password});
+    alert(result.challenge_id ? '2FA required' : 'login finished');
+    renderWrapper();
+  } catch (error) { showError(error); }
+}
+
+async function submitLaneLogin(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const lane = form.dataset.laneForm;
+  const data = new FormData(form);
+  const username = String(data.get('username') || '');
+  const password = String(data.get('password') || '');
+  if (!username.trim() || !password) {
+    alert('Apple ID and password are required');
+    return;
+  }
+  try {
+    const result = await post(`/api/wrapper/lanes/${lane}/login`, {username, password});
+    if (result.challenge_id) {
+      const code = prompt('2FA code');
+      if (code) await post(`/api/wrapper/lanes/${lane}/login/2fa`, {code});
+    }
+    renderWrapper();
+  } catch (error) { showError(error); }
+}
+
+function applySnapshot(snapshot) {
+  state.snapshot = snapshot;
+  state.jobs.clear();
+  for (const job of snapshot.jobs || []) state.jobs.set(job.id, job);
+  const logLines = Array.isArray(snapshot.log) ? snapshot.log : (snapshot.log?.lines || []);
+  state.log = logLines.map(entry => entry.line || entry);
+  state.activeHasMore = Boolean(snapshot.active_has_more);
+  state.activeAfterId = snapshot.active_after_id || '';
+  state.historyHasMore = Boolean(snapshot.history_has_more);
+  state.historyBeforeId = snapshot.history_before_id || '';
+  state.historyLoaded = false;
+  state.history = [];
+  if (state.tab === 'queue') render();
+}
+
+function applyFrame(frame) {
+  if (frame.kind === 'job' && frame.job) state.jobs.set(frame.job.id, frame.job);
+  if (frame.kind === 'deleted') for (const id of frame.ids || []) state.jobs.delete(id);
+  if (frame.kind === 'log') {
+    state.log.push(frame.line);
+    state.seq = frame.seq || state.seq;
+    if (state.log.length > 200) state.log.shift();
+  }
+  if (frame.kind === 'queue-control' && state.snapshot) state.snapshot.queue_paused = frame.paused;
+  if (frame.kind === 'batch') loadSnapshot();
+  if (state.tab === 'queue') render();
+}
+
+function connect() {
+  const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
+  state.ws = new WebSocket(`${protocol}://${location.host}/api/jobs/ws`);
+  state.ws.onmessage = event => {
+    const frame = JSON.parse(event.data);
+    if (frame.kind === 'snapshot') applySnapshot(frame);
+    else if (frame.kind !== 'heartbeat') applyFrame(frame);
+  };
+  state.ws.onclose = () => setTimeout(connect, 2000);
+}
+
+async function loadSnapshot() {
+  try {
+    const snapshot = await api('/api/jobs');
+    snapshot.kind = 'snapshot';
+    snapshot.queue_paused = state.snapshot?.queue_paused;
+    snapshot.log = {lines: state.log.map(line => ({line}))};
+    applySnapshot(snapshot);
+  } catch {}
+}
+
+async function loadStats() {
+  try {
+    state.stats = await api('/api/stats');
+    if (state.tab === 'queue') {
+      const cards = document.querySelector('.grid.cards');
+      if (cards) {
+        const snapshot = state.snapshot || {};
+        cards.innerHTML = `${countCards(snapshot.counts || {})}${statsCards()}`;
+      }
+    }
+  } catch {}
+}
+
+async function health() {
+  try {
+    const status = await api('/api/status');
+    const element = document.getElementById('health');
+    element.innerHTML = status.wrapper.ready ? '' : `<div class="banner">${esc(status.wrapper.detail || 'wrapper is not ready')}</div>`;
+  } catch {}
+}
+
+renderShell();
+connect();
+loadSnapshot();
+loadStats();
+health();
+setInterval(() => { loadStats(); health(); }, 10000);
