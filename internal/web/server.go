@@ -11,6 +11,7 @@ import (
 
 	"github.com/lqvp/amdl_extend/internal/auth"
 	"github.com/lqvp/amdl_extend/internal/config"
+	"github.com/lqvp/amdl_extend/internal/events"
 	"github.com/lqvp/amdl_extend/internal/jobs"
 	"github.com/lqvp/amdl_extend/internal/resolver"
 )
@@ -21,6 +22,9 @@ type Dependencies struct {
 	RememberLeaves  func(leaves []jobs.Leaf, createdIDs []int64) error
 	PublishBatch    func(url string, created, deduplicated []int64)
 	SetPaused       func(paused bool)
+	PublishJob      func(jobID int64)
+	Events          *events.Broker
+	RecentLog       *events.RecentLog
 }
 
 type Server struct {
@@ -64,6 +68,7 @@ func (server *Server) routes() {
 	server.mux.HandleFunc("GET /api/jobs/lookup", server.requireAuth(http.HandlerFunc(server.lookupJobs)))
 	server.mux.HandleFunc("POST /api/jobs/requeue", server.requireAuth(http.HandlerFunc(server.requeueJobs)))
 	server.mux.HandleFunc("GET /api/jobs/export", server.requireAuth(http.HandlerFunc(server.exportJobs)))
+	server.mux.HandleFunc("GET /api/jobs/ws", server.streamJobs)
 	server.mux.HandleFunc("POST /api/jobs/cancel", server.requireAuth(http.HandlerFunc(server.cancelJobs)))
 	server.mux.HandleFunc("DELETE /api/jobs/finished", server.requireAuth(http.HandlerFunc(server.deleteFinishedJobs)))
 	server.mux.HandleFunc("DELETE /api/jobs/pending", server.requireAuth(http.HandlerFunc(server.deletePendingJobs)))

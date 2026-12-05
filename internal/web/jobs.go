@@ -113,6 +113,18 @@ func (server *Server) listJobs(writer http.ResponseWriter, request *http.Request
 	writeJSON(writer, 200, map[string]any{"jobs": jobPayloads(rows)})
 }
 
+func (server *Server) publishEvent(data any) {
+	if server.deps.Events != nil {
+		_ = server.deps.Events.Publish("jobs", data)
+	}
+}
+
+func (server *Server) publishJob(jobID int64) {
+	if server.deps.PublishJob != nil {
+		server.deps.PublishJob(jobID)
+	}
+}
+
 func optionalQuery(request *http.Request, key string) *string {
 	values, ok := request.URL.Query()[key]
 	if !ok {
@@ -139,6 +151,7 @@ func (server *Server) pauseJobs(paused bool) http.HandlerFunc {
 		if server.deps.SetPaused != nil {
 			server.deps.SetPaused(paused)
 		}
+		server.publishEvent(map[string]any{"kind": "queue-control", "paused": paused})
 		writeJSON(writer, 200, map[string]any{"paused": paused})
 	}
 }
@@ -279,6 +292,7 @@ func (server *Server) deleteJob(writer http.ResponseWriter, request *http.Reques
 		return
 	}
 	job, _ = server.jobs.Get(id)
+	server.publishJob(id)
 	writeJSON(writer, 200, JobPayload(*job))
 }
 
@@ -310,6 +324,7 @@ func (server *Server) retryJob(writer http.ResponseWriter, request *http.Request
 		return
 	}
 	job, _ = server.jobs.Get(id)
+	server.publishJob(id)
 	writeJSON(writer, 200, JobPayload(*job))
 }
 
@@ -337,6 +352,9 @@ func (server *Server) requeueJobs(writer http.ResponseWriter, request *http.Requ
 		writeError(writer, 500, err.Error(), nil)
 		return
 	}
+	for _, id := range result.Requeued {
+		server.publishJob(id)
+	}
 	writeJSON(writer, 200, map[string]any{"requeued": result.Requeued, "refused": result.Refused})
 }
 
@@ -356,6 +374,9 @@ func (server *Server) cancelJobs(writer http.ResponseWriter, request *http.Reque
 	if err != nil {
 		writeError(writer, 500, err.Error(), nil)
 		return
+	}
+	for _, id := range result.Cancelled {
+		server.publishJob(id)
 	}
 	writeJSON(writer, 200, map[string]any{"cancelled": result.Cancelled, "refused": result.Refused})
 }
@@ -380,6 +401,9 @@ func (server *Server) answerDeleted(writer http.ResponseWriter, ids []int64, err
 	if err != nil {
 		writeError(writer, 500, err.Error(), nil)
 		return
+	}
+	if len(ids) != 0 {
+		server.publishEvent(map[string]any{"kind": "deleted", "ids": ids})
 	}
 	writeJSON(writer, 200, map[string]any{"deleted": len(ids), "ids": ids})
 }

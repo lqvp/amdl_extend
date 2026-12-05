@@ -74,7 +74,7 @@ func (broker *Broker) Publish(channel string, data any) error {
 	return nil
 }
 
-func (broker *Broker) Subscribe(channel string, replay bool, initial func() any) (*Subscription, error) {
+func (broker *Broker) Subscribe(channel string, replay bool, initial func() (any, error)) (*Subscription, error) {
 	if initial != nil && replay {
 		return nil, fmt.Errorf("an initial message requires replay=false")
 	}
@@ -91,7 +91,11 @@ func (broker *Broker) Subscribe(channel string, replay bool, initial func() any)
 
 	var messages []string
 	if initial != nil {
-		message, err := EncodeMessage(initial())
+		value, initialErr := initial()
+		message, err := EncodeMessage(value)
+		if initialErr != nil {
+			err = initialErr
+		}
 		if err != nil {
 			delete(state.subscribers, subscriber)
 			broker.mu.Unlock()
