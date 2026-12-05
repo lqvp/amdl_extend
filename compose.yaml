@@ -167,7 +167,7 @@ services:
       # AppleMusicDecrypt/ instead of the mount -- so the client always writes to /library.
       # Name a different root here and downloads land in a tree nothing ever scans: every
       # track re-downloads, forever, with no error. No build can catch an operator-edited
-      # value, so `create_app`'s lifespan checks containment at boot and refuses to start,
+      # value, so the Go hub validates containment at boot and refuses to start,
       # naming both this write path and the configured scan roots.
       #
       # There is only one root, so nothing about a drive being absent applies. An unreadable

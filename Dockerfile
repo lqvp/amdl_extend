@@ -406,9 +406,8 @@ RUN set -eu; \
 # image has no pytest and no host-relative wrapper path to probe. hub/deploy/ IS copied, but
 # only the one file below, because the gate has to run inside the image it is checking.
 COPY hub/hub /app/hub/hub
-# Not launched by the current entrypoint yet. It is copied now so the migration's
-# structured upstream boundary can already run as `python -m vendor_adapter.app` in
-# the same image, before the Go hub takes over process supervision.
+# The Go entrypoint launches this structured upstream boundary as its supervised
+# `python -m vendor_adapter.app` child process.
 COPY hub/vendor_adapter /app/hub/vendor_adapter
 COPY hub/deploy/build_gate.py /app/build_gate.py
 COPY --from=go-build /out/amd-hub /app/amd-hub
@@ -419,12 +418,12 @@ RUN test -x /app/amd-hub
 # `import hub` needs a sys.path entry holding `hub/__init__.py`. The package is COPYed to
 # /app/hub/hub, so that entry is /app/hub. The plan's Step 1 says /app, which is the *project*
 # directory: it holds `hub/`, but that is a plain directory with no `__init__.py`, so it can
-# only ever contribute a namespace package whose `hub.app` does not resolve.
+# only ever contribute a namespace package whose `hub.ripper_host` does not resolve.
 #
 # **The honest caveat, because the failure mode is easy to overstate: with the WORKDIR below,
 # /app works anyway.** Under `-m`, sys.path[0] is the working directory, and WORKDIR is
 # /app/hub -- already the package root -- so the CWD supplies the real package before
-# PYTHONPATH is consulted. Measured inside this image, `import hub.app`:
+# PYTHONPATH is consulted. Measured inside this image, `import hub.ripper_host`:
 #
 #     PYTHONPATH   CWD         hub.__path__            result
 #     /app/hub     /app/hub    ['/app/hub/hub']        regular   <- shipped
@@ -470,7 +469,7 @@ ENV AMD_WRAPPER_HOST=127.0.0.1
 ENV AMD_WRAPPER_PORT=12340
 ENV AMD_BIND=0.0.0.0
 ENV AMD_PORT=8080
-# There is no default for this one, anywhere. `load_settings` raises if it is unset, so this
+# There is no default for this one, anywhere. Go config loading raises if it is unset, so this
 # ENV is not a fallback over a bad default -- it is the only thing that lets a bare
 # `docker run` of this image start at all. It names the container-side path, which the
 # `dirPathFormat` seds above also derive from, so the client's write target and the hub's

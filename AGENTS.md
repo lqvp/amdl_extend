@@ -220,9 +220,9 @@ cd hub && uv run pytest -v                   # ~880 tests; `--collect-only -q` c
   writing to (that was a self-inflicted 153 s read pass every five minutes). Only the library
   page, the duplicates report and the manual rescan ask for a fresh walk. The walk runs on a
   daemon thread so a stop is not held by it.
-- **A shutdown stops new claims.** `_worker` checks `state.stopping` beside `queue_paused`;
-  without it a drain kept claiming the next row as each finished, which with a 36k queue is
-  the 300 s timeout on every stop rather than a real drain.
+- **A shutdown stops new claims.** The Go scheduler checks the stopping state beside
+  `queue_paused`; without it a drain kept claiming the next row as each finished, which with a
+  36k queue is the 300 s timeout on every stop rather than a real drain.
 - **`running` rows do not survive an ungraceful stop.** `JobStore.recover_interrupted` requeues
   them to `waiting` at boot: `claim_next` only takes `queued` and the API refuses to retry
   `running`, so without the sweep such a row displays as a download in progress for ever.
@@ -273,8 +273,8 @@ holds the why-and-how at length; the invariants are:
   for exactly the window in which routing a track there produces an empty download.
 - **The client's `/m3u8` semaphore is sized to the lane count, not the vendor default.**
   Vendor `WrapperClient` defaults to 2 for a `lite` instance (one Android VM); the hub routes
-  over several lanes, so `create_app` passes `max(2, AMD_WRAPPER_LANES)` through the seam's
-  `WrapperCreator` subclass. `AMD_M3U8_CONCURRENCY` overrides it (1..16; 0 = auto). This only
+  over several lanes, so the vendor adapter passes `max(2, AMD_WRAPPER_LANES)` through the
+  seam's `WrapperCreator` subclass. `AMD_M3U8_CONCURRENCY` overrides it (1..16; 0 = auto). This only
   shortens the metadata phase, which is ~20% of a track (median 2.3 s against 7.9 s of audio
   transfer/decrypt); it is not a throughput fix on its own.
 - **The router's readiness round is single-flight, not cached.** Concurrent routed requests
