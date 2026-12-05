@@ -29,6 +29,22 @@ func TestTokenVerifiesAndRetirementRevokes(t *testing.T) {
 	}
 }
 
+func TestRestartDoesNotResurrectRetiredSessions(t *testing.T) {
+	secret := []byte("01234567890123456789012345678901")
+	first, err := NewStore(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := first.Issue()
+	second, err := NewStore(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Verify(token, time.Now()) {
+		t.Fatal("token issued before restart accepted")
+	}
+}
+
 func TestMalformedAndTamperedTokensAreRefused(t *testing.T) {
 	store := newTestStore(t)
 	for _, token := range []string{"", "x", "x.y", store.Issue() + "x"} {

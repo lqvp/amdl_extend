@@ -42,7 +42,7 @@ func NewStore(secret []byte) (*Store, error) {
 	if len(secret) < 32 {
 		return nil, fmt.Errorf("session secret must be at least 32 bytes, got %d", len(secret))
 	}
-	return &Store{secret: append([]byte(nil), secret...), maxAttempts: 10, window: 5 * time.Minute, maxAge: MaxAgeSeconds * time.Second, attempts: make(map[string][]time.Time)}, nil
+	return &Store{secret: append([]byte(nil), secret...), maxAttempts: 10, window: 5 * time.Minute, maxAge: MaxAgeSeconds * time.Second, attempts: make(map[string][]time.Time), generation: int(time.Now().UnixNano())}, nil
 }
 
 func VerifyPassword(candidate, expected string) bool {
