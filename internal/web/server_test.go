@@ -86,6 +86,18 @@ func TestSuccessfulLoginRestoresAttemptBudget(t *testing.T) {
 	}
 }
 
+func TestOversizeLoginBodyIsRejected(t *testing.T) {
+	server := newTestServer(t)
+	recorder := httptest.NewRecorder()
+	body := strings.NewReader(`{"password":"correct horse","padding":"` + strings.Repeat("x", 8192) + `"}`)
+	request := httptest.NewRequest("POST", "/api/auth/login", body)
+	request.Header.Set("Content-Type", "application/json")
+	server.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("status=%d", recorder.Code)
+	}
+}
+
 func TestLoginRateLimitResponse(t *testing.T) {
 	server := newTestServer(t)
 	for index := 0; index < 10; index++ {

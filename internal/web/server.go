@@ -74,7 +74,8 @@ func (server *Server) requireAuth(next http.Handler) http.HandlerFunc {
 	}
 }
 
-func (server *Server) loginCredentials(request *http.Request) string {
+func (server *Server) loginCredentials(writer http.ResponseWriter, request *http.Request) string {
+	request.Body = http.MaxBytesReader(writer, request.Body, 4096)
 	contentType := request.Header.Get("Content-Type")
 	if strings.HasPrefix(contentType, "application/json") {
 		var body struct {
@@ -91,11 +92,11 @@ func (server *Server) loginCredentials(request *http.Request) string {
 	return request.Form.Get("password")
 }
 
-func (server *Server) checkLogin(request *http.Request) error {
+func (server *Server) checkLogin(writer http.ResponseWriter, request *http.Request) error {
 	if err := server.sessions.CheckRateLimit(auth.ClientAddress(request), time.Now()); err != nil {
 		return err
 	}
-	if !auth.VerifyPassword(server.loginCredentials(request), server.settings.Password) {
+	if !auth.VerifyPassword(server.loginCredentials(writer, request), server.settings.Password) {
 		return errWrongPassword
 	}
 	server.sessions.Forget(auth.ClientAddress(request))
@@ -109,7 +110,7 @@ func (server *Server) issueCookie(writer http.ResponseWriter, request *http.Requ
 }
 
 func (server *Server) loginAPI(writer http.ResponseWriter, request *http.Request) {
-	err := server.checkLogin(request)
+	err := server.checkLogin(writer, request)
 	if err == nil {
 		server.issueCookie(writer, request)
 		writeJSON(writer, http.StatusOK, map[string]any{"authenticated": true})
@@ -160,7 +161,7 @@ func (server *Server) loginPage(writer http.ResponseWriter, request *http.Reques
 }
 
 func (server *Server) loginForm(writer http.ResponseWriter, request *http.Request) {
-	err := server.checkLogin(request)
+	err := server.checkLogin(writer, request)
 	if err == nil {
 		server.issueCookie(writer, request)
 		http.Redirect(writer, request, "/", http.StatusSeeOther)
