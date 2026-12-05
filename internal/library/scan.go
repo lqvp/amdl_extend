@@ -27,7 +27,7 @@ type LibraryScan struct {
 }
 
 func (scan *LibraryScan) Degraded() []string {
-	var degraded []string
+	degraded := []string{}
 	for index, root := range scan.Roots {
 		if index < len(scan.Reachable) && !scan.Reachable[index] {
 			degraded = append(degraded, root)
