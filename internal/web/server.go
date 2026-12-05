@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -109,6 +110,8 @@ func (server *Server) routes() {
 	server.mux.HandleFunc("POST /logout", server.logoutForm)
 	server.mux.HandleFunc("GET /{$}", server.queuePage)
 	server.mux.HandleFunc("GET /queue", server.queuePage)
+	server.mux.HandleFunc("GET /library", server.queuePage)
+	server.mux.HandleFunc("GET /wrapper", server.queuePage)
 	server.mux.HandleFunc("GET /static/app.css", server.staticCSS)
 	server.mux.HandleFunc("GET /static/app.js", server.staticJS)
 	server.mux.HandleFunc("GET /static/", server.requireAuth(http.NotFoundHandler()))
@@ -259,17 +262,23 @@ func (server *Server) queuePage(writer http.ResponseWriter, request *http.Reques
 		return
 	}
 	writer.Header().Set("Content-Type", "text/html; charset=utf-8")
-	fmt.Fprint(writer, page("amdl queue", `<main id="app"><h1>amdl queue</h1><p>The Go frontend is being assembled.</p></main><script src="/static/app.js" defer></script>`))
+	fmt.Fprint(writer, page("amdl queue", `<div id="app"></div><script src="/static/app.js" defer></script>`))
 }
+
+//go:embed static/app.css
+var embeddedCSS string
+
+//go:embed static/app.js
+var embeddedJS string
 
 func (server *Server) staticCSS(writer http.ResponseWriter, request *http.Request) {
 	writer.Header().Set("Content-Type", "text/css; charset=utf-8")
 	writer.Header().Set("Cache-Control", "no-cache")
-	fmt.Fprint(writer, `body{margin:0;font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0}.login{max-width:22rem;margin:20vh auto;padding:2rem;background:#1e293b;border-radius:1rem}input,button{font:inherit;padding:.7rem;border-radius:.5rem;border:1px solid #64748b}input{width:100%;box-sizing:border-box;margin-bottom:1rem}button{width:100%;background:#38bdf8;border:0;color:#082f49;font-weight:700}.error{color:#fca5a5}main{padding:2rem}`)
+	fmt.Fprint(writer, embeddedCSS)
 }
 
 func (server *Server) staticJS(writer http.ResponseWriter, request *http.Request) {
 	writer.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 	writer.Header().Set("Cache-Control", "no-cache")
-	fmt.Fprint(writer, `// Placeholder while the Vue frontend port is assembled.`)
+	fmt.Fprint(writer, embeddedJS)
 }

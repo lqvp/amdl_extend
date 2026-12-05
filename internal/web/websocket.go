@@ -153,6 +153,7 @@ func (server *Server) jobsSnapshot() (map[string]any, error) {
 	return map[string]any{
 		"kind": "snapshot", "jobs": answer["jobs"],
 		"history_has_more": answer["history_has_more"], "history_before_id": answer["history_before_id"],
+		"active_has_more": answer["active_has_more"], "active_after_id": answer["active_after_id"],
 		"counts": counts, "queue_paused": server.queue.paused.Load(), "log": logSnapshot,
 	}, nil
 }
