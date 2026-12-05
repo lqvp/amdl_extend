@@ -122,6 +122,13 @@ def test_health_and_lifecycle_use_the_injected_host():
     assert host.closed is True
 
 
+def test_shutdown_callback_runs_inside_the_application_lifespan():
+    calls = []
+    with TestClient(create_app(host=FakeHost(), shutdown_callback=lambda: calls.append("shutdown"))):
+        pass
+    assert calls == ["shutdown"]
+
+
 def test_catalog_album_info_and_real_url_are_thin_proxies():
     host = FakeHost()
     with client_for(host) as client:

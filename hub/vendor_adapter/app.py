@@ -313,6 +313,7 @@ def create_app(
     host_factory: Callable[..., Any] | None = None,
     manage_lifecycle: bool = True,
     auth_token: str | None = None,
+    shutdown_callback: Callable[[], None] | None = None,
 ) -> FastAPI:
     state = AdapterState()
     if auth_token is None:
@@ -337,13 +338,17 @@ def create_app(
         try:
             yield
         finally:
-            tasks = [record.task for record in state.records.values() if record.task]
-            for task in tasks:
-                task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            if manage_lifecycle and state.host is not None:
-                await state.host.close()
+            try:
+                tasks = [record.task for record in state.records.values() if record.task]
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                if manage_lifecycle and state.host is not None:
+                    await state.host.close()
+            finally:
+                if shutdown_callback is not None:
+                    shutdown_callback()
 
     app = FastAPI(title="amdl vendor adapter", lifespan=lifespan)
     app.state.adapter = state
@@ -526,20 +531,30 @@ def remove_unix_socket_if_same(socket_path: str, expected: os.stat_result) -> No
 def main() -> None:
     socket_path = os.environ.get("AMD_ADAPTER_SOCKET")
     auth_token = os.environ.get("AMD_ADAPTER_TOKEN", "")
-    app = create_app(auth_token=auth_token)
+    shutdown_callback = None
+    listener = None
     if socket_path:
         # Bind before RipperHost changes the process CWD into the vendor tree.
         socket_path = os.path.abspath(os.path.expanduser(socket_path))
         listener = bind_private_unix_socket(socket_path)
         bound_stat = os.lstat(socket_path)
+
+        def shutdown_callback() -> None:
+            listener.close()
+            remove_unix_socket_if_same(socket_path, bound_stat)
+
+    app = create_app(auth_token=auth_token, shutdown_callback=shutdown_callback)
+    if listener is not None:
         try:
             config = uvicorn.Config(app, log_level=os.environ.get("AMD_ADAPTER_LOG_LEVEL", "info"))
             # Passing ownership of the listener lets uvicorn close it while shutting down.
             # `fd=` would leave this copy open but unresponsive until process exit.
             uvicorn.Server(config).run(sockets=[listener])
         finally:
-            listener.close()
-            remove_unix_socket_if_same(socket_path, bound_stat)
+            # Uvicorn re-raises SIGTERM after shutdown, so this outer cleanup does not run
+            # for the common signal path; the lifespan callback above does. Keep this for
+            # startup errors and non-signal exits. The cleanup itself is idempotent.
+            shutdown_callback()
     else:
         host = os.environ.get("AMD_ADAPTER_HOST", "127.0.0.1")
         if not is_loopback_host(host) and not auth_token:
