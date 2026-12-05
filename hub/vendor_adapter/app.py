@@ -10,23 +10,30 @@ progress sampling and filename rendering through upstream's own helpers.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import dataclasses
+import ipaddress
 import json
 import os
+import stat
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlparse
 
 import uvicorn
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
 from hub.jobs import Leaf
 from hub.ripper_host import RipperHost
+
+APPLE_HOST_SUFFIXES = ("music.apple.com", "itunes.apple.com")
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+MAX_REDIRECTS = 8
+FINISHED_RIP_RETENTION = 256
 
 
 def default_config_path() -> Path:
@@ -98,7 +105,10 @@ class RipRecord:
         self.finished = False
 
     def publish(self, event: dict[str, Any]) -> None:
-        self.history.append(event)
+        if event.get("type") == "progress" and self.history and self.history[-1].get("type") == "progress":
+            self.history[-1] = event
+        else:
+            self.history.append(event)
         for queue in tuple(self.subscribers):
             queue.put_nowait(event)
         if event.get("type") == "terminal":
@@ -163,6 +173,10 @@ class AdapterState:
             }
         record.publish(terminal)
         self.by_adam_id.pop(leaf.adam_id, None)
+        self.records[record.id] = self.records.pop(record.id)
+        finished = [rip_id for rip_id, item in self.records.items() if item.finished]
+        for rip_id in finished[:-FINISHED_RIP_RETENTION]:
+            self.records.pop(rip_id, None)
         if cancelled:
             raise asyncio.CancelledError
 
@@ -198,6 +212,47 @@ def needed(payload: dict[str, Any], name: str) -> Any:
     return value
 
 
+def is_apple_https_url(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and any(
+        host == suffix or host.endswith(f".{suffix}") for suffix in APPLE_HOST_SUFFIXES
+    )
+
+
+async def resolve_apple_real_url(api, url: str) -> str:
+    """Resolve an Apple share URL without following a redirect off Apple's hosts."""
+    if not is_apple_https_url(url):
+        raise HTTPException(
+            status_code=422,
+            detail="url must be an https://music.apple.com or https://itunes.apple.com URL",
+        )
+
+    current = url
+    for _ in range(MAX_REDIRECTS + 1):
+        try:
+            response = await api._request("GET", current, follow_redirects=False)
+        except AttributeError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail="vendor catalogue client cannot perform redirect-safe requests",
+            ) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"vendor URL resolution failed: {exc}") from exc
+        if response.status_code not in REDIRECT_STATUSES:
+            final_url = str(response.url)
+            if not is_apple_https_url(final_url):
+                raise HTTPException(status_code=502, detail="vendor URL resolution left Apple hosts")
+            return final_url
+        location = response.headers.get("location")
+        if not location:
+            raise HTTPException(status_code=502, detail="vendor URL resolution returned a redirect without Location")
+        current = urljoin(current, location)
+        if not is_apple_https_url(current):
+            raise HTTPException(status_code=502, detail="vendor URL resolution redirected off Apple hosts")
+    raise HTTPException(status_code=502, detail="vendor URL resolution exceeded the redirect limit")
+
+
 def encode_event(event: dict[str, Any]) -> bytes:
     return (json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
 
@@ -206,9 +261,10 @@ async def event_stream(record: RipRecord) -> AsyncIterator[bytes]:
     queue: asyncio.Queue = asyncio.Queue()
     record.subscribers.add(queue)
     try:
-        for event in list(record.history):
+        history = list(record.history)
+        for event in history:
             yield encode_event(event)
-        if record.finished:
+        if any(event.get("type") == "terminal" for event in history):
             return
         while True:
             event = await queue.get()
@@ -219,23 +275,50 @@ async def event_stream(record: RipRecord) -> AsyncIterator[bytes]:
         record.subscribers.discard(queue)
 
 
+def configured_m3u8_concurrency(env=os.environ) -> int | None:
+    raw = env.get("AMD_M3U8_CONCURRENCY", "")
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        raise RuntimeError(f"AMD_M3U8_CONCURRENCY must be an integer, got {raw!r}") from None
+    if value == 0:
+        try:
+            lanes = int(env.get("AMD_WRAPPER_LANES", "1"))
+        except ValueError:
+            lanes = 1
+        return max(2, lanes)
+    if not 1 <= value <= 16:
+        raise RuntimeError(
+            f"AMD_M3U8_CONCURRENCY must be between 1 and 16, or 0 for auto, got {value}"
+        )
+    return value
+
+
+def is_loopback_host(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host.lower() in {"localhost", "localhost.localdomain"}
+
+
 def create_app(
     *,
     host: Any | None = None,
     host_factory: Callable[..., Any] | None = None,
     manage_lifecycle: bool = True,
+    auth_token: str | None = None,
 ) -> FastAPI:
     state = AdapterState()
+    if auth_token is None:
+        auth_token = os.environ.get("AMD_ADAPTER_TOKEN", "")
 
     if host_factory is None:
         host_factory = lambda: RipperHost(  # noqa: E731
             config_path=Path(os.environ.get("AMD_VENDOR_CONFIG", default_config_path())),
             on_progress=state.publish_progress,
-            m3u8_concurrency=(
-                int(os.environ["AMD_M3U8_CONCURRENCY"])
-                if os.environ.get("AMD_M3U8_CONCURRENCY")
-                else None
-            ),
+            m3u8_concurrency=configured_m3u8_concurrency(),
         )
 
     @asynccontextmanager
@@ -260,6 +343,12 @@ def create_app(
 
     app = FastAPI(title="amdl vendor adapter", lifespan=lifespan)
     app.state.adapter = state
+
+    @app.middleware("http")
+    async def require_adapter_token(request, call_next):
+        if auth_token and request.headers.get("authorization") != f"Bearer {auth_token}":
+            return JSONResponse(status_code=401, content={"detail": "missing or invalid adapter token"})
+        return await call_next(request)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -287,7 +376,8 @@ def create_app(
 
     @app.post("/v1/catalog/real-url")
     async def real_url(payload: dict[str, Any]) -> Any:
-        return {"url": await call_catalog(require_host(state), "get_real_url", needed(payload, "url"))}
+        api = require_web_api(require_host(state))
+        return {"url": await resolve_apple_real_url(api, needed(payload, "url"))}
 
     @app.post("/v1/catalog/song-info")
     async def song_info(payload: dict[str, Any]) -> Any:
@@ -391,15 +481,31 @@ def create_app(
 
 def main() -> None:
     socket_path = os.environ.get("AMD_ADAPTER_SOCKET")
-    app = create_app()
+    auth_token = os.environ.get("AMD_ADAPTER_TOKEN", "")
+    app = create_app(auth_token=auth_token)
     if socket_path:
-        with contextlib.suppress(FileNotFoundError):
+        # Resolve before RipperHost changes the process CWD into the vendor tree.
+        socket_path = str(Path(socket_path).expanduser().resolve(strict=False))
+        if os.path.lexists(socket_path):
+            mode = os.lstat(socket_path).st_mode
+            if not stat.S_ISSOCK(mode):
+                raise RuntimeError(
+                    f"AMD_ADAPTER_SOCKET={socket_path} exists and is not a socket; refusing to delete it"
+                )
             os.unlink(socket_path)
+        # The adapter is a machine boundary, not a shared local service. A socket created
+        # under the process umask 077 is not connectable by other users even in a shared dir.
+        os.umask(0o077)
         uvicorn.run(app, uds=socket_path, log_level=os.environ.get("AMD_ADAPTER_LOG_LEVEL", "info"))
     else:
+        host = os.environ.get("AMD_ADAPTER_HOST", "127.0.0.1")
+        if not is_loopback_host(host) and not auth_token:
+            raise RuntimeError(
+                "AMD_ADAPTER_TOKEN is required when AMD_ADAPTER_HOST is not loopback"
+            )
         uvicorn.run(
             app,
-            host=os.environ.get("AMD_ADAPTER_HOST", "127.0.0.1"),
+            host=host,
             port=int(os.environ.get("AMD_ADAPTER_PORT", "8765")),
             log_level=os.environ.get("AMD_ADAPTER_LOG_LEVEL", "info"),
         )

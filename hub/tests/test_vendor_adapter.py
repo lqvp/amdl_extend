@@ -12,7 +12,12 @@ import time
 
 from fastapi.testclient import TestClient
 
-from vendor_adapter.app import create_app
+from vendor_adapter.app import (
+    RipRecord,
+    configured_m3u8_concurrency,
+    create_app,
+    event_stream,
+)
 
 LEAF_PAYLOAD = {
     "adam_id": "1440857781",
@@ -26,12 +31,27 @@ LEAF_PAYLOAD = {
 }
 
 
+class FakeResponse:
+    def __init__(self, url, *, status_code=200, headers=None):
+        self.url = url
+        self.status_code = status_code
+        self.headers = headers or {}
+
+
 class FakeAPI:
+    def __init__(self):
+        self.requests = []
+        self.redirects = {}
+
+    async def _request(self, method, url, **kwargs):
+        self.requests.append((method, url, kwargs))
+        target = self.redirects.get(url)
+        if target is None:
+            return FakeResponse(url)
+        return FakeResponse(url, status_code=302, headers={"location": target})
+
     async def get_album_info(self, album_id, storefront, lang):
         return {"data": [{"id": album_id, "storefront": storefront, "lang": lang}]}
-
-    async def get_real_url(self, url):
-        return f"resolved:{url}"
 
 
 class FakeHost:
@@ -107,7 +127,7 @@ def test_catalog_album_info_and_real_url_are_thin_proxies():
 
         real = client.post("/v1/catalog/real-url", json={"url": "https://music.apple.com/x"})
         assert real.status_code == 200
-        assert real.json() == {"url": "resolved:https://music.apple.com/x"}
+        assert real.json() == {"url": "https://music.apple.com/x"}
 
 
 def test_catalog_requires_fields():
@@ -217,3 +237,62 @@ def test_unknown_rip_is_404():
         assert client.get("/v1/rips/missing").status_code == 404
         assert client.get("/v1/rips/missing/events").status_code == 404
         assert client.post("/v1/rips/missing/cancel").status_code == 404
+
+
+def test_real_url_rejects_non_apple_targets_without_fetching():
+    host = FakeHost()
+    with client_for(host) as client:
+        response = client.post("/v1/catalog/real-url", json={"url": "https://169.254.169.254/latest"})
+        assert response.status_code == 422
+        assert host.web_api.requests == []
+
+
+def test_real_url_does_not_follow_redirects_off_apple_hosts():
+    host = FakeHost()
+    source = "https://itunes.apple.com/album/id123"
+    host.web_api.redirects[source] = "https://169.254.169.254/latest"
+    with client_for(host) as client:
+        response = client.post("/v1/catalog/real-url", json={"url": source})
+        assert response.status_code == 502
+        assert len(host.web_api.requests) == 1
+        assert host.web_api.requests[0][2]["follow_redirects"] is False
+
+
+def test_adapter_token_protects_every_endpoint():
+    host = FakeHost()
+    with TestClient(create_app(host=host, auth_token="secret")) as client:
+        assert client.get("/health").status_code == 401
+        assert client.get("/health", headers={"authorization": "Bearer wrong"}).status_code == 401
+        assert client.get("/health", headers={"authorization": "Bearer secret"}).status_code == 200
+
+
+def test_m3u8_zero_uses_the_existing_auto_rule():
+    assert configured_m3u8_concurrency({"AMD_M3U8_CONCURRENCY": "0"}) == 2
+    assert configured_m3u8_concurrency({"AMD_M3U8_CONCURRENCY": "0", "AMD_WRAPPER_LANES": "4"}) == 4
+    assert configured_m3u8_concurrency({"AMD_M3U8_CONCURRENCY": "6"}) == 6
+
+
+def test_progress_history_keeps_only_the_latest_progress_event():
+    record = RipRecord("rip", None)
+    for done in (10, 20, 30):
+        record.publish({"type": "progress", "rip_id": "rip", "adam_id": "a", "bytes_done": done})
+    assert len(record.history) == 1
+    assert record.history[0]["bytes_done"] == 30
+
+
+async def test_event_stream_reads_terminal_queued_while_history_replays():
+    record = RipRecord("rip", None)
+    progress = {"type": "progress", "rip_id": "rip", "adam_id": "a", "bytes_done": 10}
+    terminal = {"type": "terminal", "rip_id": "rip", "adam_id": "a", "status": "done"}
+    record.publish(progress)
+
+    stream = event_stream(record)
+    assert json.loads(await anext(stream))["type"] == "progress"
+    record.publish(terminal)
+    assert json.loads(await anext(stream))["type"] == "terminal"
+    try:
+        await anext(stream)
+    except StopAsyncIteration:
+        pass
+    else:
+        raise AssertionError("event stream did not end after the terminal event")
