@@ -131,4 +131,11 @@ func TestJobExportCSVAndValidation(t *testing.T) {
 	if recorder.Code != http.StatusBadRequest {
 		t.Fatalf("bad kind=%d", recorder.Code)
 	}
+	for _, target := range []string{"/api/jobs/export?kind=", "/api/jobs/export?format="} {
+		recorder = httptest.NewRecorder()
+		server.ServeHTTP(recorder, authed(httptest.NewRequest("GET", target, nil), cookie))
+		if recorder.Code != http.StatusBadRequest {
+			t.Fatalf("%s=%d", target, recorder.Code)
+		}
+	}
 }

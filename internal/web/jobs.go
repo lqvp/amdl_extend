@@ -419,13 +419,14 @@ func (server *Server) exportJobs(writer http.ResponseWriter, request *http.Reque
 	if !server.requireJobs(writer) {
 		return
 	}
-	kind := request.URL.Query().Get("kind")
-	if kind == "" {
-		kind = "history"
+	query := request.URL.Query()
+	kind := "history"
+	if values, present := query["kind"]; present {
+		kind = values[0]
 	}
-	format := request.URL.Query().Get("format")
-	if format == "" {
-		format = "csv"
+	format := "csv"
+	if values, present := query["format"]; present {
+		format = values[0]
 	}
 	if kind != "queue" && kind != "history" {
 		writeError(writer, 400, fmt.Sprintf("%q is not an export kind. Use 'queue' or 'history'.", kind), nil)
