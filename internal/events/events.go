@@ -140,7 +140,11 @@ type Subscription struct {
 func (subscription *Subscription) Next(ctx context.Context) (string, error) {
 	if len(subscription.pending) > 0 {
 		message := subscription.pending[0]
+		subscription.pending[0] = ""
 		subscription.pending = subscription.pending[1:]
+		if len(subscription.pending) == 0 {
+			subscription.pending = nil
+		}
 		return message, nil
 	}
 	select {

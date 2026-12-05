@@ -162,3 +162,19 @@ func TestBacklogReplayDoesNotConsumeLiveQueueCapacity(t *testing.T) {
 		}
 	}
 }
+
+func TestConsumedBacklogIsReleased(t *testing.T) {
+	broker := NewBroker(1)
+	if err := broker.Publish("jobs", map[string]int{"id": 1}); err != nil {
+		t.Fatal(err)
+	}
+	subscription, err := broker.Subscribe("jobs", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer subscription.Close()
+	_ = next(t, subscription)
+	if subscription.pending != nil {
+		t.Fatalf("pending backlog retained: %#v", subscription.pending)
+	}
+}
