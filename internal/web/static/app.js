@@ -14,6 +14,7 @@ const state = {
   historyHasMore: false,
   historyBeforeId: '',
   historyLoaded: false,
+  historyPending: new Set(),
 };
 
 const app = document.getElementById('app');
@@ -409,6 +410,7 @@ function applySnapshot(snapshot) {
   state.historyBeforeId = snapshot.history_before_id || '';
   state.historyLoaded = false;
   state.history = [];
+  state.historyPending.clear();
   if (state.tab === 'queue') render();
 }
 
@@ -419,12 +421,19 @@ function applyFrame(frame) {
     if (state.historyLoaded) {
       const index = state.history.findIndex(job => job.id === frame.job.id);
       if (activeStatuses.has(frame.job.status)) {
-        if (index >= 0) state.history.splice(index, 1);
+        if (index >= 0) {
+          state.history.splice(index, 1);
+          state.historyPending.add(frame.job.id);
+        }
       } else if (index >= 0) {
         state.history[index] = frame.job;
-      } else if (!state.history.length || frame.job.id > state.history[state.history.length - 1].id || !state.historyHasMore) {
-        state.history.push(frame.job);
-        state.history.sort((a, b) => b.id - a.id);
+        state.historyPending.delete(frame.job.id);
+      } else {
+        const wasPending = state.historyPending.delete(frame.job.id);
+        if (wasPending || !state.history.length || frame.job.id > state.history[state.history.length - 1].id || !state.historyHasMore) {
+          state.history.push(frame.job);
+          state.history.sort((a, b) => b.id - a.id);
+        }
       }
     }
   }
@@ -432,6 +441,7 @@ function applyFrame(frame) {
     for (const id of frame.ids || []) {
       state.jobs.delete(id);
       state.history = state.history.filter(job => job.id !== id);
+      state.historyPending.delete(id);
     }
   }
   if (frame.kind === 'log') {
