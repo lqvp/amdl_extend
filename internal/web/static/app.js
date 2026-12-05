@@ -1,4 +1,4 @@
-const state={tab:'queue',snapshot:null,jobs:new Map(),log:[],seq:0,ws:null};
+const initialTab=['queue','library','wrapper'].includes(location.pathname.slice(1))?location.pathname.slice(1):'queue';const state={tab:initialTab,snapshot:null,jobs:new Map(),log:[],seq:0,ws:null};
 const app=document.getElementById('app');
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function api(path,opts={}){
