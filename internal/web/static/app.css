@@ -359,7 +359,8 @@ tbody tr { transition: background 140ms ease; }
 tbody tr:hover { background: rgb(253 233 238 / 0.45); }
 tr.running td { background: rgb(169 203 197 / 0.09); }
 tr.failed td { background: rgb(184 58 89 / 0.035); }
-.track-cell { min-width: 0; }
+.track-cell { min-width: 0; overflow-wrap: anywhere; }
+.track-cell .small { overflow-wrap: anywhere; }
 .track-title {
   display: block;
   color: var(--fg-strong);
