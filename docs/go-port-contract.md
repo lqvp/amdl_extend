@@ -497,12 +497,12 @@ frontend自体はVite/Vue等へ丸ごと置き換えてよいが、操作面は�
 
 ### Phase 5 wrapper
 
-- [ ] fake wrapper harness
-- [ ] supervisor lifecycle
-- [ ] failure taxonomy/latch
-- [ ] login/2FA secret handling
-- [ ] multi-lane identity/ports
-- [ ] router affinity/readiness
+- [x] fake wrapper harness
+- [x] supervisor lifecycle
+- [x] failure taxonomy/latch
+- [x] login/2FA secret handling
+- [x] multi-lane identity/ports
+- [x] router affinity/readiness
 
 ### Phase 6 resolver/vendor client
 
