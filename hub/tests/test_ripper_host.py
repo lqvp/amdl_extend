@@ -142,7 +142,6 @@ _PATH_ATTRS = frozenset({"sys.path"})
 # shape was still open while two files shared the `vendor.py` basename across directories.
 _EXEMPT_UPSTREAM_IMPORTERS = {
     (HUB_PACKAGE / "ripper_host.py").resolve(): frozenset({"upstream-import", "sys-path"}),
-    (HUB_PACKAGE / "vendor.py").resolve(): frozenset({"upstream-import"}),
 }
 
 # Dotted name of an `ast.Attribute` or `ast.Name`, or None if it is anything else
@@ -162,9 +161,8 @@ def _dotted(node: ast.AST) -> str | None:
 # is an artefact of a build rather than something to review.
 #
 # `hub/deploy/` is included: it holds `build_gate.py`, which runs *inside* the
-# image and imports `hub.app` and `hub.ripper_host`, and `acceptance_check.py`,
-# which imports `hub.dedup` and `hub.library_scan`. Both are hub-owned and
-# importable, so both are exactly what this boundary is for -- a deployment script
+# image and imports `hub.ripper_host`. Deployment scripts are hub-owned and
+# importable, so they are exactly what this boundary is for -- a deployment script
 # that reached `import src.*` directly would be a second, unreviewed way into the
 # vendor tree, and the one file that runs before the app does is the worst place
 # for it to be invisible.
@@ -338,7 +336,7 @@ def test_the_boundary_walk_visits_every_hub_module():
     assert len(files) == len(on_disk), (
         f"the boundary walk saw {len(files)} files, rglob sees {len(on_disk)}"
     )
-    assert len(files) >= 9, f"expected the hub package to hold >= 9 modules, saw {files}"
+    assert len(files) >= 2, f"expected the adapter seam modules to be present, saw {files}"
 
 
 def test_only_ripper_host_imports_applemusicdecrypt():
@@ -468,8 +466,7 @@ def test_the_exemptions_are_two_named_files_that_both_really_import_upstream():
     """
     assert _EXEMPT_UPSTREAM_IMPORTERS == {
         (HUB_PACKAGE / "ripper_host.py").resolve(): frozenset({"upstream-import", "sys-path"}),
-        (HUB_PACKAGE / "vendor.py").resolve(): frozenset({"upstream-import"}),
-    }
+        }
 
     for path in sorted(_EXEMPT_UPSTREAM_IMPORTERS):
         assert path.is_file(), f"{path} is exempt from the boundary but does not exist"
@@ -550,12 +547,7 @@ def test_the_exemption_is_narrower_than_the_rule_it_escapes():
             probe.unlink()
 
     # (3) `sys.path` is the seam's, and only inside the one function that must.
-    # `ripper_host.py` is exempt from that rule because it *owns* `_ensure_vendor_on_path`;
-    # `vendor.py` is not, and must reach the vendor root through it instead.
-    vendor_path = (HUB_PACKAGE / "vendor.py").resolve()
-    assert [
-        m for category, m in _file_offenders(vendor_path) if category == "sys-path"
-    ] == [], "vendor.py must reach the vendor root through ripper_host, not sys.path"
+    # `ripper_host.py` is exempt from that rule because it *owns* `_ensure_vendor_on_path`.
 
 
 def test_registers_every_creart_creator_in_dependency_order():
@@ -697,7 +689,7 @@ class _FakeTask:
     """Stands in for `src.task.Task` for the outcome the seam reads back.
 
     `status` is the *name* rather than the enum, because importing `src.task.Status` from a
-    test is the boundary `tests/test_ripper_host.py` exists to enforce. `_raise_unless_finished`
+    test is the boundary `tests/test_ripper_host.py` exists to enforce. `_finished_status`
     compares against the real enum, and these tests reach it only through the seam, so the
     string is turned into the real value by the fake -- through the same seam that
     `RipperHost` uses.
@@ -934,9 +926,9 @@ async def test_run_song_does_not_raise_when_upstream_says_already_exist(ripping_
     for downloads that did the right thing, and `test_..._reports_failure_by_returning` is the
     test that would have caught the over-correction.
     """
-    for outcome in ("DONE", "ALREADY_EXIST"):
+    for outcome, expected in (("DONE", "done"), ("ALREADY_EXIST", "already_exists")):
         ripping_host._ripper.outcome = outcome
-        await ripping_host.run_song(LEAF, force=False)  # no raise
+        assert await ripping_host.run_song(LEAF, force=False) == expected
     # Both really were attempted, so "no raise" is not "the call never happened".
     assert len(ripping_host._ripper.calls) == 2
     # And both really did register a task, which is what the outcome was read from. A version
@@ -1895,7 +1887,7 @@ def test_a_task_error_is_explained_on_its_way_into_the_job_message(tmp_path, mon
     host = RipperHost(tmp_path / "config.toml")
     host._started = True
     with pytest.raises(RipperHostError) as excinfo:
-        host._raise_unless_finished(LEAF, _Task())
+        host._finished_status(LEAF, _Task())
     assert "extended asset URLs" in str(excinfo.value)
 
 

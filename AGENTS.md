@@ -8,8 +8,9 @@ facts that are hard to infer from the code.
 
 `origin/arena/01a0e5ba-amdl-extend` holds 13 commits that port `hub/` to Go (34 `.go` files,
 last touched 2026-09-28, 36 commits behind this branch). **It is abandoned, not pending** —
-the Python hub is the hub. Nothing on the current branch depends on it, `git ls-files '*.go'`
-is empty here, and `main`/`master` never carried it.
+do not revive those commits as implementation input. The current Go migration is the new
+implementation under `cmd/amd-hub` and `internal/`, with the Python hub retained only where
+the vendor adapter still needs it during the transition.
 
 This paragraph exists because the branch is the single largest undocumented thing in the
 repository: a reader who finds it in `git branch -r` has no way to tell "work in progress I
@@ -135,7 +136,7 @@ copy that the build ignores, so an edit made there cannot reach the image and
 cp .env.example .env && $EDITOR .env        # AMD_PASSWORD is required
 docker compose up -d --build
 docker compose logs -f amd-hub
-cd hub && uv run pytest -v                   # ~880 tests; `--collect-only -q` counts
+cd hub && uv run pytest -v                   # adapter seam + deployment contract tests
 ```
 
 ### Verifying changes
@@ -158,21 +159,7 @@ cd hub && uv run pytest -v                   # ~880 tests; `--collect-only -q` c
   suite grows).
 - Any `docker compose` subcommand on a fresh checkout fails on the `:?` guards by
   design — compose interpolates the whole file before anything else. Copy `.env` first.
-- `hub/deploy/` holds the deployment's probes: `build_gate.py` runs as the image's
-  last build step; `acceptance_check.py` checks library claims against the real
-  mounted tree (copy it in with `docker compose cp`, not `docker cp`);
-  `mutation_check.py` mutates Dockerfile/compose/.dockerignore to prove each
-  invariant can actually fail — run it after changing any deployment assertion. It rewrites
-  tracked files in place and so refuses to start on a dirty tree: commit or stash first, or
-  run it in a throwaway copy. `--check-patterns` is the 5-second half — it reports which
-  mutations no longer match anything (a *stale* pattern is a broken check, not a caught
-  mutation, and it is reported as its own category rather than as a survivor) without
-  running pytest; start there after touching `scheduler.py`, `api/library.py`,
-  `library.html`, `Dockerfile`, `compose.yaml` or `.dockerignore`, since those are what the
-  patterns point at;
-  `oversubscribe_check.py` re-runs a timing-sensitive test under 2× CPU (one
-  supervisor test passed 25/25 isolated and failed 20/20 oversubscribed, so a lone
-  pass on those is not evidence).
+- `hub/deploy/build_gate.py` runs as the image's last build step and asserts the finished image layout.
 - ruff is configured in `hub/pyproject.toml` (`F821` is the rule that matters —
   an undefined-name `NameError` shipped once because a "ruff clean" didn't cover
   `ripper_host.py`; `E501` is deliberately off). It **is** a CI gate:
@@ -186,20 +173,17 @@ cd hub && uv run pytest -v                   # ~880 tests; `--collect-only -q` c
   single-uid map, so a non-root container cannot write a root-owned rootfs.
 - **No `network_mode: host`.** The launcher does not unshare a network
   namespace, so `host` would put its bind on the host's loopback.
-- **One process.** `--workers 1` lives in `hub.app.main()`.
+- **One process.** The image entrypoint is the Go `/app/amd-hub` binary; do not add replicas, scaling flags or a second hub process.
 - **Both `security_opt` values are mandatory** and `cap_add` must stay absent.
 - **The Apple token DB is not on `/data`.** The launcher chroots *before*
   resolving `--base-dir`, so it needs the `wrapper-data` volume at
   `/opt/wrapper/rootfs/data`.
 - **Boot time:** ~65–75 s with no Apple account, ~20 s with one logged in.
   `start_period: 120s` covers the no-account case.
-- **Closing `/queue` tabs still shortens a stop, but no longer unblocks one.** uvicorn 0.54
-  fails the WebSocket protocol with 1012 on shutdown, so an open tab cannot hold the process;
-  `timeout_graceful_shutdown=15` caps that wait, and closing the tabs is what avoids it. The
-  drain after it is separate: in-flight downloads get up to 300 s, `:8080` is already closed
-  while it runs, and the lifespan logs
-  `shutting down: finishing in-flight downloads ... up to 300s` so a slow stop does not read
-  as a hang.
+- **Shutdown drains in-flight downloads for up to 300 s.** `:8080` closes first, the Go
+  scheduler drain runs after it, and wrapper/adapter child processes are stopped only after
+  that drain. A slow stop is expected when a rip is in flight; `stop_grace_period: 330s` is
+  what keeps Docker from SIGKILLing it ten seconds in.
 - **The queue page is a window, not the queue.** `/queue` and the WebSocket snapshot carry
   the oldest 500 active rows (the ones the queue runs next) plus the recent terminal page.
   A 36k queue used to be rendered and streamed whole -- minutes of HTML and a frozen tab. The
@@ -222,9 +206,9 @@ cd hub && uv run pytest -v                   # ~880 tests; `--collect-only -q` c
   writing to (that was a self-inflicted 153 s read pass every five minutes). Only the library
   page, the duplicates report and the manual rescan ask for a fresh walk. The walk runs on a
   daemon thread so a stop is not held by it.
-- **A shutdown stops new claims.** `_worker` checks `state.stopping` beside `queue_paused`;
-  without it a drain kept claiming the next row as each finished, which with a 36k queue is
-  the 300 s timeout on every stop rather than a real drain.
+- **A shutdown stops new claims.** The Go scheduler checks the stopping state beside
+  `queue_paused`; without it a drain kept claiming the next row as each finished, which with a
+  36k queue is the 300 s timeout on every stop rather than a real drain.
 - **`running` rows do not survive an ungraceful stop.** `JobStore.recover_interrupted` requeues
   them to `waiting` at boot: `claim_next` only takes `queued` and the API refuses to retry
   `running`, so without the sweep such a row displays as a download in progress for ever.
@@ -239,8 +223,8 @@ cd hub && uv run pytest -v                   # ~880 tests; `--collect-only -q` c
 ### Wrapper lanes
 
 `AMD_WRAPPER_LANES` (default 1) runs that many `wrapper-lite-rootless` processes; each is a
-separate Apple device, which is the only parallelism Apple allows. `hub/hub/wrapper_pool.py`
-holds the why-and-how at length; the invariants are:
+separate Apple device, which is the only parallelism Apple allows. `internal/wrappers`
+holds the Go implementation; the invariants are:
 
 - **A lane is not a device without `--device-info`.** `lite` derives the Android ID that
   identifies the device from a hash of the **account username**, and caches it in
@@ -253,7 +237,7 @@ holds the why-and-how at length; the invariants are:
   login child writes the account-hash ID over `ANDROID_ID` and the lane silently reverts to the
   shared identity.
 - **Ports are exclusive and the client's port belongs to the router.** With lanes, the client's
-  baked `[instance] url` (12340) names a router (`hub/hub/wrapper_router.py`); lanes listen on
+  baked `[instance] url` (12340) names a router (`internal/wrappers`); lanes listen on
   `12340+i`. Two `lite`s on one port do **not** fail — they `SO_REUSEPORT`-share it and answer
   each other's requests.
 - **One lane per track, not one lane per request.** `/m3u8`, `/key` and `/lyrics` for a track
@@ -275,8 +259,8 @@ holds the why-and-how at length; the invariants are:
   for exactly the window in which routing a track there produces an empty download.
 - **The client's `/m3u8` semaphore is sized to the lane count, not the vendor default.**
   Vendor `WrapperClient` defaults to 2 for a `lite` instance (one Android VM); the hub routes
-  over several lanes, so `create_app` passes `max(2, AMD_WRAPPER_LANES)` through the seam's
-  `WrapperCreator` subclass. `AMD_M3U8_CONCURRENCY` overrides it (1..16; 0 = auto). This only
+  over several lanes, so the vendor adapter passes `max(2, AMD_WRAPPER_LANES)` through the
+  seam's `WrapperCreator` subclass. `AMD_M3U8_CONCURRENCY` overrides it (1..16; 0 = auto). This only
   shortens the metadata phase, which is ~20% of a track (median 2.3 s against 7.9 s of audio
   transfer/decrypt); it is not a throughput fix on its own.
 - **The router's readiness round is single-flight, not cached.** Concurrent routed requests
@@ -288,7 +272,7 @@ holds the why-and-how at length; the invariants are:
 
 Three vocabularies, deliberately unequal: the supervisor's observation (`serving`,
 `no-account`, `down`, `unreachable`, `fatal`), the API's `reason` key, and the park message a
-waiting row carries (`PARK_MESSAGES` in `hub/hub/scheduler.py`).
+waiting row carries (`internal/scheduler`).
 
 - **`device-limit` / `account-disabled` are Apple-side.** No restart or login in this hub fixes
   them; the page names the runbook (Manage Devices, or appleid.apple.com). The cause is
@@ -337,8 +321,8 @@ start naming the variable rather than an empty library.
 `hub/hub/ripper_host.py` is the only module allowed to reach the vendor tree.
 `tests/test_ripper_host.py` walks the AST of `hub/hub/` and `hub/deploy/`,
 failing on any `import src.*`, on `importlib`/`runpy`, on `__import__`, and on
-any reference to `sys.path`. One exemption: `hub/hub/vendor.py`, a deliberate
-pass-through to a single `AppleMusicURL.parse_url`.
+any reference to `sys.path`. `ripper_host.py` is the only exempt file because it
+owns the vendor boot and its one controlled `sys.path` insert.
 
 ## Environment facts
 

@@ -697,8 +697,12 @@ class RipperHost:
             )
         return self._wrapper
 
-    async def run_song(self, leaf: Leaf, *, force: bool) -> None:
-        """Rip one track, and raise if it did not finish.
+    async def run_song(self, leaf: Leaf, *, force: bool) -> str:
+        """Rip one track, return its terminal outcome, and raise if it did not finish.
+
+        The return is `"done"` or `"already_exists"`. Existing callers may ignore it;
+        the vendor adapter uses it so upstream's `ALREADY_EXIST` success does not have to
+        be collapsed into an indistinguishable fresh download at the process boundary.
 
         **Upstream's `rip_song` reports failure by *returning*.** Its whole body is one
         `try`, and the failure arms set `task.update_status(Status.FAILED)` and
@@ -763,7 +767,7 @@ class RipperHost:
                 raise RipperHostError(
                     f"rip_song failed for adam_id={leaf.adam_id}: {exc}"
                 ) from exc
-            self._raise_unless_finished(leaf, task)
+            return self._finished_status(leaf, task)
 
 
     async def stream_kind(self, adam_id: str) -> str:
@@ -796,8 +800,8 @@ class RipperHost:
             return "legacy"
         return "unknown"
 
-    def _raise_unless_finished(self, leaf: Leaf, task) -> None:
-        """Turn a `Task` that reports failure into a `RipperHostError`, or return.
+    def _finished_status(self, leaf: Leaf, task) -> str:
+        """Return the successful terminal outcome, or turn failure into `RipperHostError`.
 
         `task is None` means the task was never registered -- which upstream also treats as a
         non-event, since `rip_song` returns early for an `adam_id` already in flight. So the
@@ -810,10 +814,12 @@ class RipperHost:
         failures for downloads that did the right thing.
         """
         if task is None:
-            return
+            return "done"
 
-        if task.status in (_status_value("DONE"), _status_value("ALREADY_EXIST")):
-            return
+        if task.status == _status_value("DONE"):
+            return "done"
+        if task.status == _status_value("ALREADY_EXIST"):
+            return "already_exists"
         detail = _explain_task_error(str(task.error) if task.error else "")
         if not detail:
             detail = f"it ended as {task.status}"
@@ -959,7 +965,7 @@ class RipperHost:
         So the queue's progress column is simply blank for a video, from start to end, and
         `hub/web/templates/job_row.html` renders that as "no progress" rather than as a bar
         at zero. The two sibling gaps on the same path are in `run_music_video` and
-        `_raise_unless_finished`'s sibling: MVs are never deduplicated (a deliberate
+        `_finished_status`'s sibling: MVs are never deduplicated (a deliberate
         non-goal, since they live in one flat `mv.saveDir` with no album scope to compare),
         and `force` is inert for them because `Flags.force_save` is not read on the Widevine
         path. Closing the progress gap means reading something out of `MVRipper`, which is

@@ -38,8 +38,7 @@ ARG WRAPPER_COMMIT=c61dea9a09627300818a026879565a213be54b73
 #   docker compose build
 #
 # The context is the workspace root because of a derivation in the code, not for
-# convenience. `hub/hub/ripper_host.py::_VENDOR_ROOT` and
-# `hub/hub/app.py::vendor_config_path` are both
+# convenience. `hub/hub/ripper_host.py::_VENDOR_ROOT` is
 # `Path(__file__).resolve().parents[2] / "AppleMusicDecrypt"`. With the package installed at
 # /app/hub/hub, parents[2] is /app, so the client has to be at /app/AppleMusicDecrypt for
 # the derivation to hold. Move either tree and the failure is not a "file not found" you can
@@ -238,7 +237,21 @@ RUN set -eux; \
     git -C /app/AppleMusicDecrypt checkout --quiet "$VENDOR_COMMIT"
 
 # ---------------------------------------------------------------------------
-# Stage 3: the runtime image
+# Stage 3: build the Go hub binary
+# ---------------------------------------------------------------------------
+# This binary is the container entrypoint. Python remains in the image only as the
+# supervised vendor adapter runtime for AppleMusicDecrypt, not as the hub.
+FROM golang:1.24.10-bookworm AS go-build
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd ./cmd
+COPY internal ./internal
+RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/amd-hub ./cmd/amd-hub
+
+# ---------------------------------------------------------------------------
+# Stage 4: the runtime image
 # ---------------------------------------------------------------------------
 FROM python:3.13-slim
 
@@ -248,8 +261,8 @@ FROM python:3.13-slim
 # ffmpeg: Phase 3's post-save ALAC integrity check. Upstream treats a missing ffmpeg as a
 # warning rather than an error, so this is a convenience today and a requirement later --
 # but it is cheap now and expensive to retrofit, which is the plan's reason for including it.
-# uv: build-time only. The venv is at /opt/venv and CMD calls its python directly, so nothing
-# re-resolves the lock at container start.
+# uv: build-time only. The venv is at /opt/venv and the Go hub passes its python to the
+# vendor adapter child process, so nothing re-resolves the lock at container start.
 RUN apt-get update \
     && apt-get install --no-install-recommends --yes \
         ca-certificates \
@@ -392,19 +405,24 @@ RUN set -eu; \
 # image has no pytest and no host-relative wrapper path to probe. hub/deploy/ IS copied, but
 # only the one file below, because the gate has to run inside the image it is checking.
 COPY hub/hub /app/hub/hub
+# The Go entrypoint launches this structured upstream boundary as its supervised
+# `python -m vendor_adapter.app` child process.
+COPY hub/vendor_adapter /app/hub/vendor_adapter
 COPY hub/deploy/build_gate.py /app/build_gate.py
+COPY --from=go-build /out/amd-hub /app/amd-hub
+RUN test -x /app/amd-hub
 
 # PYTHONPATH is /app/hub -- the directory that CONTAINS the package.
 #
 # `import hub` needs a sys.path entry holding `hub/__init__.py`. The package is COPYed to
 # /app/hub/hub, so that entry is /app/hub. The plan's Step 1 says /app, which is the *project*
 # directory: it holds `hub/`, but that is a plain directory with no `__init__.py`, so it can
-# only ever contribute a namespace package whose `hub.app` does not resolve.
+# only ever contribute a namespace package whose `hub.ripper_host` does not resolve.
 #
 # **The honest caveat, because the failure mode is easy to overstate: with the WORKDIR below,
 # /app works anyway.** Under `-m`, sys.path[0] is the working directory, and WORKDIR is
 # /app/hub -- already the package root -- so the CWD supplies the real package before
-# PYTHONPATH is consulted. Measured inside this image, `import hub.app`:
+# PYTHONPATH is consulted. Measured inside this image, `import hub.ripper_host`:
 #
 #     PYTHONPATH   CWD         hub.__path__            result
 #     /app/hub     /app/hub    ['/app/hub/hub']        regular   <- shipped
@@ -450,7 +468,7 @@ ENV AMD_WRAPPER_HOST=127.0.0.1
 ENV AMD_WRAPPER_PORT=12340
 ENV AMD_BIND=0.0.0.0
 ENV AMD_PORT=8080
-# There is no default for this one, anywhere. `load_settings` raises if it is unset, so this
+# There is no default for this one, anywhere. Go config loading raises if it is unset, so this
 # ENV is not a fallback over a bad default -- it is the only thing that lets a bare
 # `docker run` of this image start at all. It names the container-side path, which the
 # `dirPathFormat` seds above also derive from, so the client's write target and the hub's
@@ -458,19 +476,17 @@ ENV AMD_PORT=8080
 # reports the root as degraded, and scans nothing -- so the bind is not optional in
 # practice, only in syntax.
 ENV AMD_LIBRARY_ROOTS=${AMD_DOWNLOAD_ROOT}
+ENV AMD_VENDOR_CONFIG=/app/AppleMusicDecrypt/config.toml
+ENV AMD_ADAPTER_PYTHON=/opt/venv/bin/python
+ENV AMD_ADAPTER_SOCKET=/data/adapter.sock
 
 EXPOSE 8080
 
-# `python -m hub.app`, not `uvicorn hub.app:app`. main() reads the environment and serves on
-# one worker, so the settings and the lifespan the process actually runs are the ones the
-# factory was handed. A `--workers 1` that lives only in a compose file is a default someone
-# can raise, and the broker, the job store, the leaf registry, the scheduler and the session
-# generation all live on app.state -- so a second worker would be a second of each of those:
-# two schedulers claiming jobs, two leaf registries, and a logout that revokes only the
-# sessions its own worker minted.
-CMD ["/opt/venv/bin/python", "-m", "hub.app"]
+# The Go hub is the single entrypoint. It owns the broker, job store, scheduler, sessions
+# and wrapper supervision in one process, then starts the Python vendor adapter as a child
+# for the upstream AppleMusicDecrypt boundary. Python is therefore still present, but it is
+# no longer the process that owns queue state or serves the operator-facing API.
+CMD ["/app/amd-hub"]
 
-# The build gate, last, so it sees the finished image. AMD_PASSWORD is a throwaway for this
-# step only -- load_settings will not build Settings without one and the gate has to reach
-# vendor_config_path() through the real code path -- and it is never written anywhere.
-RUN AMD_PASSWORD=build-time-check-only /opt/venv/bin/python /app/build_gate.py
+# The build gate, last, so it sees the finished image.
+RUN /opt/venv/bin/python /app/build_gate.py
