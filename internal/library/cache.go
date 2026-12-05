@@ -46,6 +46,19 @@ func (cache *ScanCache) Current(ctx context.Context) (*LibraryScan, error) {
 	return cache.refresh(false)
 }
 
+func (cache *ScanCache) RefreshInBackground() {
+	cache.mu.Lock()
+	if cache.refreshing {
+		cache.mu.Unlock()
+		return
+	}
+	cache.refreshing = true
+	cache.mu.Unlock()
+	go func() {
+		_, _ = cache.refresh(true)
+	}()
+}
+
 func (cache *ScanCache) Refresh(ctx context.Context) (*LibraryScan, error) {
 	return cache.refresh(true)
 }

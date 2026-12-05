@@ -159,9 +159,10 @@ func run() int {
 		return cachedLanguage
 	}
 
-	scanCache := library.NewScanCache(settings.LibraryRoots)
+	uiScanCache := library.NewScanCache(settings.LibraryRoots)
+	schedulerScanCache := library.NewScanCache(settings.LibraryRoots)
 	duplicateCheck := func(ctx context.Context, leaf jobs.Leaf) (string, bool, error) {
-		scan, err := scanCache.Current(ctx)
+		scan, err := schedulerScanCache.Current(ctx)
 		if err != nil {
 			return "", false, err
 		}
@@ -214,11 +215,14 @@ func run() int {
 					publishLog("wrapper problem: " + problem)
 				}
 			},
-			QueueIdle: scanCache.Invalidate,
+			QueueIdle: schedulerScanCache.Invalidate,
 		},
 	})
 	if recovered, err := store.RecoverInterrupted(); err == nil && recovered > 0 {
 		publishLog(fmt.Sprintf("recovered %d interrupted job(s) as waiting", recovered))
+	}
+	if counts, err := store.Counts(); err == nil && counts["queued"]+counts["waiting"]+counts["running"] == 0 {
+		uiScanCache.RefreshInBackground()
 	}
 	runtimeCtx, stopRuntime := context.WithCancel(context.Background())
 	schedulerDone := make(chan error, 1)
@@ -242,6 +246,17 @@ func run() int {
 			Catalog: adapterClient, DefaultLanguage: defaultLanguage,
 			RememberLeaves: jobScheduler.RememberLeaves, SetPaused: jobScheduler.SetPaused, PublishJob: publishJob,
 			Events: broker, RecentLog: recentLog,
+			LibraryCurrent: uiScanCache.Current, LibraryRefresh: uiScanCache.Refresh, LibrarySnapshot: uiScanCache.Snapshot,
+			PoolStatus: jobScheduler.PoolStatus,
+			LaneStatus: func() (int, int) {
+				running := 0
+				for _, lane := range wrapperPool.Lanes() {
+					if lane.Running() {
+						running++
+					}
+				}
+				return running, len(wrapperPool.Lanes())
+			},
 			PublishBatch: func(url string, created, deduplicated []int64) {
 				_ = broker.Publish("jobs", map[string]any{"kind": "batch", "url": url, "created": created, "deduplicated": deduplicated})
 			},
