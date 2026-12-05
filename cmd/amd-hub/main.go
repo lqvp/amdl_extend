@@ -14,6 +14,7 @@ import (
 
 	"github.com/lqvp/amdl_extend/internal/auth"
 	"github.com/lqvp/amdl_extend/internal/config"
+	"github.com/lqvp/amdl_extend/internal/jobs"
 	"github.com/lqvp/amdl_extend/internal/web"
 )
 
@@ -25,6 +26,13 @@ func main() {
 		os.Exit(1)
 	}
 
+	store, err := jobs.Open(settings.DBPath)
+	if err != nil {
+		logger.Error("job store error", "error", err)
+		os.Exit(1)
+	}
+	defer store.Close()
+
 	sessions, err := auth.NewStore(settings.SessionSecret)
 	if err != nil {
 		logger.Error("session configuration error", "error", err)
@@ -33,7 +41,7 @@ func main() {
 
 	server := &http.Server{
 		Addr:              net.JoinHostPort(settings.Bind, strconv.Itoa(settings.Port)),
-		Handler:           web.New(settings, sessions),
+		Handler:           web.New(settings, sessions, store),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		IdleTimeout:       60 * time.Second,

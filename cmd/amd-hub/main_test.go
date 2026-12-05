@@ -19,7 +19,7 @@ func TestHealthEndpoint(t *testing.T) {
 	}
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/api/health", nil)
-	web.New(settings, sessions).ServeHTTP(recorder, request)
+	web.New(settings, sessions, nil).ServeHTTP(recorder, request)
 
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d", recorder.Code)

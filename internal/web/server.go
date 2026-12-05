@@ -11,16 +11,19 @@ import (
 
 	"github.com/lqvp/amdl_extend/internal/auth"
 	"github.com/lqvp/amdl_extend/internal/config"
+	"github.com/lqvp/amdl_extend/internal/jobs"
 )
 
 type Server struct {
 	settings *config.Settings
 	sessions *auth.Store
+	jobs     *jobs.Store
+	queue    *queueState
 	mux      *http.ServeMux
 }
 
-func New(settings *config.Settings, sessions *auth.Store) *Server {
-	server := &Server{settings: settings, sessions: sessions, mux: http.NewServeMux()}
+func New(settings *config.Settings, sessions *auth.Store, store *jobs.Store) *Server {
+	server := &Server{settings: settings, sessions: sessions, jobs: store, queue: &queueState{}, mux: http.NewServeMux()}
 	server.routes()
 	return server
 }
@@ -37,6 +40,20 @@ func (server *Server) routes() {
 	server.mux.HandleFunc("GET /api/health", func(writer http.ResponseWriter, request *http.Request) {
 		writeJSON(writer, http.StatusOK, map[string]any{"status": "ok"})
 	})
+	server.mux.HandleFunc("GET /api/jobs", server.requireAuth(http.HandlerFunc(server.listJobs)))
+	server.mux.HandleFunc("GET /api/jobs/counts", server.requireAuth(http.HandlerFunc(server.jobCounts)))
+	server.mux.HandleFunc("POST /api/jobs/pause", server.requireAuth(server.pauseJobs(true)))
+	server.mux.HandleFunc("POST /api/jobs/resume", server.requireAuth(server.pauseJobs(false)))
+	server.mux.HandleFunc("GET /api/jobs/history", server.requireAuth(http.HandlerFunc(server.jobHistory)))
+	server.mux.HandleFunc("GET /api/jobs/active", server.requireAuth(http.HandlerFunc(server.activeJobs)))
+	server.mux.HandleFunc("GET /api/jobs/lookup", server.requireAuth(http.HandlerFunc(server.lookupJobs)))
+	server.mux.HandleFunc("POST /api/jobs/requeue", server.requireAuth(http.HandlerFunc(server.requeueJobs)))
+	server.mux.HandleFunc("POST /api/jobs/cancel", server.requireAuth(http.HandlerFunc(server.cancelJobs)))
+	server.mux.HandleFunc("DELETE /api/jobs/finished", server.requireAuth(http.HandlerFunc(server.deleteFinishedJobs)))
+	server.mux.HandleFunc("DELETE /api/jobs/pending", server.requireAuth(http.HandlerFunc(server.deletePendingJobs)))
+	server.mux.HandleFunc("GET /api/jobs/{job_id}", server.requireAuth(http.HandlerFunc(server.getJob)))
+	server.mux.HandleFunc("DELETE /api/jobs/{job_id}", server.requireAuth(http.HandlerFunc(server.deleteJob)))
+	server.mux.HandleFunc("POST /api/jobs/{job_id}/retry", server.requireAuth(http.HandlerFunc(server.retryJob)))
 	server.mux.HandleFunc("POST /api/auth/login", server.loginAPI)
 	server.mux.HandleFunc("POST /api/auth/logout", server.logoutAPI)
 	server.mux.HandleFunc("GET /api/auth/session", server.sessionAPI)

@@ -20,7 +20,7 @@ func newTestServer(t *testing.T) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return New(settings, sessions)
+	return New(settings, sessions, nil)
 }
 
 func login(t *testing.T, server *Server, remoteAddr, password string) *httptest.ResponseRecorder {
