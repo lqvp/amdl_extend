@@ -8,19 +8,25 @@ import (
 
 const CacheRefreshInterval = 5 * time.Minute
 
+type scanCall struct {
+	done chan struct{}
+	scan *LibraryScan
+	err  error
+}
+
 type ScanCache struct {
 	roots []string
 
-	scanMu     sync.Mutex
 	mu         sync.Mutex
 	scan       *LibraryScan
 	scannedAt  time.Time
 	refreshing bool
 	generation uint64
+	inflight   map[uint64]*scanCall
 }
 
 func NewScanCache(roots []string) *ScanCache {
-	return &ScanCache{roots: append([]string(nil), roots...)}
+	return &ScanCache{roots: append([]string(nil), roots...), inflight: map[uint64]*scanCall{}}
 }
 
 func (cache *ScanCache) Current(ctx context.Context) (*LibraryScan, error) {
@@ -53,9 +59,6 @@ func (cache *ScanCache) Invalidate() {
 }
 
 func (cache *ScanCache) refresh(force bool) (*LibraryScan, error) {
-	cache.scanMu.Lock()
-	defer cache.scanMu.Unlock()
-
 	cache.mu.Lock()
 	if !force && cache.scan != nil {
 		scan := cache.scan
@@ -63,16 +66,32 @@ func (cache *ScanCache) refresh(force bool) (*LibraryScan, error) {
 		return scan, nil
 	}
 	generation := cache.generation
+	call := cache.inflight[generation]
+	owner := false
+	if call == nil {
+		call = &scanCall{done: make(chan struct{})}
+		cache.inflight[generation] = call
+		owner = true
+	}
 	cache.mu.Unlock()
+
+	if !owner {
+		<-call.done
+		return call.scan, call.err
+	}
 
 	scan, err := ScanRoots(cache.roots...)
 	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	cache.refreshing = false
 	if err == nil && generation == cache.generation {
 		cache.scan = scan
 		cache.scannedAt = time.Now()
 	}
+	cache.refreshing = false
+	delete(cache.inflight, generation)
+	call.scan = scan
+	call.err = err
+	close(call.done)
+	cache.mu.Unlock()
 	return scan, err
 }
 
