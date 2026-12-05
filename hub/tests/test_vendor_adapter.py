@@ -14,6 +14,7 @@ import stat
 import time
 
 import pytest
+import uvicorn
 from fastapi.testclient import TestClient
 
 from vendor_adapter.app import (
@@ -22,6 +23,7 @@ from vendor_adapter.app import (
     configured_m3u8_concurrency,
     create_app,
     event_stream,
+    remove_unix_socket_if_same,
 )
 
 LEAF_PAYLOAD = {
@@ -322,6 +324,36 @@ def test_unix_socket_bind_refuses_a_symlink_to_another_socket(tmp_path):
         assert link_path.is_symlink()
     finally:
         victim.close()
+
+
+async def test_uvicorn_server_takes_ownership_of_a_prebound_unix_socket(tmp_path):
+    async def asgi_app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    listener = bind_private_unix_socket(str(tmp_path / "adapter.sock"))
+    server = uvicorn.Server(uvicorn.Config(asgi_app, log_level="error"))
+    task = asyncio.create_task(server.serve(sockets=[listener]))
+    try:
+        for _ in range(100):
+            if server.started:
+                break
+            await asyncio.sleep(0.01)
+        assert server.started is True
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(task, 2)
+    assert listener.fileno() == -1
+
+
+def test_unix_socket_cleanup_removes_the_bound_socket_file(tmp_path):
+    path = tmp_path / "adapter.sock"
+    listener = bind_private_unix_socket(str(path))
+    bound_stat = os.lstat(path)
+    listener.close()
+
+    remove_unix_socket_if_same(str(path), bound_stat)
+    assert not path.exists()
 
 
 async def test_event_stream_reads_terminal_queued_while_history_replays():

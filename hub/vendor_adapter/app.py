@@ -510,14 +510,36 @@ def bind_private_unix_socket(path: str) -> socket.socket:
     return listener
 
 
+def remove_unix_socket_if_same(socket_path: str, expected: os.stat_result) -> None:
+    try:
+        current = os.lstat(socket_path)
+    except FileNotFoundError:
+        return
+    if (
+        stat.S_ISSOCK(current.st_mode)
+        and current.st_dev == expected.st_dev
+        and current.st_ino == expected.st_ino
+    ):
+        os.unlink(socket_path)
+
+
 def main() -> None:
     socket_path = os.environ.get("AMD_ADAPTER_SOCKET")
     auth_token = os.environ.get("AMD_ADAPTER_TOKEN", "")
     app = create_app(auth_token=auth_token)
     if socket_path:
         # Bind before RipperHost changes the process CWD into the vendor tree.
+        socket_path = os.path.abspath(os.path.expanduser(socket_path))
         listener = bind_private_unix_socket(socket_path)
-        uvicorn.run(app, fd=listener.fileno(), log_level=os.environ.get("AMD_ADAPTER_LOG_LEVEL", "info"))
+        bound_stat = os.lstat(socket_path)
+        try:
+            config = uvicorn.Config(app, log_level=os.environ.get("AMD_ADAPTER_LOG_LEVEL", "info"))
+            # Passing ownership of the listener lets uvicorn close it while shutting down.
+            # `fd=` would leave this copy open but unresponsive until process exit.
+            uvicorn.Server(config).run(sockets=[listener])
+        finally:
+            listener.close()
+            remove_unix_socket_if_same(socket_path, bound_stat)
     else:
         host = os.environ.get("AMD_ADAPTER_HOST", "127.0.0.1")
         if not is_loopback_host(host) and not auth_token:
