@@ -270,7 +270,7 @@ func checkKey(leaf Leaf) error {
 }
 
 func (store *Store) CreateBatch(parentURL, parentType string, leaves []Leaf, force bool) (BatchResult, error) {
-	var result BatchResult
+	result := BatchResult{Created: []int64{}, Skipped: []int64{}, Deduplicated: []int64{}}
 	if !contains(ParentTypes, parentType) {
 		return result, fmt.Errorf("parent_type must be one of %v, got %q", ParentTypes, parentType)
 	}
@@ -286,10 +286,17 @@ func (store *Store) CreateBatch(parentURL, parentType string, leaves []Leaf, for
 		if err := checkKey(leaf); err != nil {
 			return result, &BatchRefused{Message: err.Error(), Result: result}
 		}
-		inserted, err := store.db.Exec(
-			"INSERT INTO job (url, url_type, adam_id, title, codec, language, duration_ms, force, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
-			parentURL, parentType, leaf.AdamID, leaf.Title, leaf.Codec, leaf.Language, nullableInt64(leaf.DurationMS), forceInt, stamp,
-		)
+		insert := func() (int64, error) {
+			inserted, err := store.db.Exec(
+				"INSERT INTO job (url, url_type, adam_id, title, codec, language, duration_ms, force, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
+				parentURL, parentType, leaf.AdamID, leaf.Title, leaf.Codec, leaf.Language, nullableInt64(leaf.DurationMS), forceInt, stamp,
+			)
+			if err != nil {
+				return 0, err
+			}
+			return inserted.LastInsertId()
+		}
+		id, err := insert()
 		if err != nil {
 			if !isDedupeViolation(err) {
 				return result, err
@@ -298,15 +305,17 @@ func (store *Store) CreateBatch(parentURL, parentType string, leaves []Leaf, for
 			if lookupErr != nil {
 				return result, lookupErr
 			}
-			if holder == nil {
+			if holder != nil {
+				result.Deduplicated = append(result.Deduplicated, *holder)
+				continue
+			}
+			// The holder can finish between the rejected insert and its lookup. In
+			// that case the slot is already free, so the leaf itself is retried rather
+			// than aborting the rest of the batch.
+			id, err = insert()
+			if err != nil {
 				return result, err
 			}
-			result.Deduplicated = append(result.Deduplicated, *holder)
-			continue
-		}
-		id, err := inserted.LastInsertId()
-		if err != nil {
-			return result, err
 		}
 		result.Created = append(result.Created, id)
 	}
@@ -900,7 +909,7 @@ func (store *Store) queryJobs(query string, params ...any) ([]Job, error) {
 }
 
 func scanJobs(rows *sql.Rows) ([]Job, error) {
-	var jobs []Job
+	jobs := make([]Job, 0)
 	for rows.Next() {
 		var job Job
 		var parentID, bytesDone, bytesTotal, durationMS sql.NullInt64
