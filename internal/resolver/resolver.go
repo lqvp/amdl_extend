@@ -381,6 +381,7 @@ func artistLeaves(ctx context.Context, parsed *ParsedURL, codec, language string
 	errs := make([]error, len(albums))
 	gate := make(chan struct{}, ArtistAlbumConcurrency)
 	var wg sync.WaitGroup
+	parentCtx := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	for index, album := range albums {
@@ -408,6 +409,9 @@ func artistLeaves(ctx context.Context, parsed *ParsedURL, codec, language string
 		if err != nil && !errors.Is(err, context.Canceled) {
 			return nil, err
 		}
+	}
+	if parentCtx.Err() != nil {
+		return nil, parentCtx.Err()
 	}
 	leaves := []jobs.Leaf{}
 	for _, part := range results {

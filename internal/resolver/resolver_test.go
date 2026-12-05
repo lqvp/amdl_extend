@@ -205,3 +205,15 @@ func TestMusicVideoNeedsNoCatalogMetadata(t *testing.T) {
 		t.Fatalf("leaves=%#v calls=%v", leaves, catalog.calls)
 	}
 }
+
+func TestArtistExpansionCancellationIsNotPartialSuccess(t *testing.T) {
+	catalog := &fakeCatalog{responses: map[string][]any{
+		"artist-albums": {[]any{"https://music.apple.com/jp/album/one/1"}},
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	leaves, err := Expand(ctx, artistURL, "alac", "ja", catalog)
+	if err == nil || leaves != nil {
+		t.Fatalf("leaves=%#v err=%v", leaves, err)
+	}
+}
