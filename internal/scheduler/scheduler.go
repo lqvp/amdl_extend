@@ -567,7 +567,7 @@ func (scheduler *Scheduler) applyProgress(jobID int64, event vendorclient.RipEve
 }
 
 func isCancellation(err error) bool {
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	return errors.Is(err, context.Canceled)
 }
 
 func abs(value float64) float64 {
@@ -782,6 +782,15 @@ func (scheduler *Scheduler) resolveExpansion(ctx context.Context, key expansionK
 		return nil, 0, err
 	}
 	scheduler.mu.Lock()
+	if call, ok := scheduler.expansions[key]; ok {
+		scheduler.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.leaves, call.baselineJobID, call.err
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		}
+	}
 	call := &expansionCall{done: make(chan struct{}), baselineJobID: baselineJobID}
 	scheduler.expansions[key] = call
 	scheduler.expansionOrder = append(scheduler.expansionOrder, key)
@@ -797,7 +806,7 @@ func (scheduler *Scheduler) resolveExpansion(ctx context.Context, key expansionK
 	scheduler.mu.Lock()
 	if err == nil {
 		call.leaves = leaves
-	} else {
+	} else if scheduler.expansions[key] == call {
 		delete(scheduler.expansions, key)
 	}
 	call.err = err
