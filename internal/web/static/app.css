@@ -254,6 +254,7 @@ a:hover { color: var(--pink-accent); }
 .stack { display: grid; gap: 0.75rem; }
 .small { font-size: 0.84rem; }
 .hidden { display: none !important; }
+.mt { margin-top: 1rem; }
 
 .banner {
   padding: 0.7rem 1rem;
