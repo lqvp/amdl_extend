@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -16,8 +18,13 @@ import (
 	"github.com/lqvp/amdl_extend/internal/adapter"
 	"github.com/lqvp/amdl_extend/internal/auth"
 	"github.com/lqvp/amdl_extend/internal/config"
+	"github.com/lqvp/amdl_extend/internal/events"
 	"github.com/lqvp/amdl_extend/internal/jobs"
+	"github.com/lqvp/amdl_extend/internal/library"
+	"github.com/lqvp/amdl_extend/internal/resolver"
+	"github.com/lqvp/amdl_extend/internal/scheduler"
 	"github.com/lqvp/amdl_extend/internal/web"
+	"github.com/lqvp/amdl_extend/internal/wrappers"
 )
 
 func main() {
@@ -45,12 +52,73 @@ func run() int {
 		return 1
 	}
 
+	broker := events.NewBroker(events.SubscriberQueueSize)
+	recentLog := events.NewRecentLog(events.RecentLogLines)
+	publishLog := func(line string) {
+		seq := recentLog.Append(line)
+		_ = broker.Publish("jobs", map[string]any{"kind": "log", "line": line, "seq": seq})
+	}
+
+	laneSpecs, err := wrappers.LaneSpecs(wrappers.LaneSettings{
+		WrapperLanes: settings.WrapperLanes, RipConcurrency: settings.RipConcurrency,
+		WrapperBaseDir: settings.WrapperBaseDir, WrapperPort: settings.WrapperPort, WrapperBinary: settings.WrapperBinary,
+	}, "")
+	if err != nil {
+		logger.Error("wrapper lane configuration error", "error", err)
+		return 1
+	}
+	routerPort := 0
+	if len(laneSpecs) > 1 {
+		routerPort = settings.WrapperPort
+	}
+	wrapperPool := wrappers.NewPool(laneSpecs, settings.WrapperBinary, settings.WrapperHost, publishLog, routerPort, nil)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_ = wrapperPool.Stop(ctx)
+	}()
+	if err := wrapperPool.Start(context.Background()); err != nil {
+		logger.Error("wrapper did not start", "error", err)
+		return 1
+	}
+
+	var routerServer *http.Server
+	if len(laneSpecs) > 1 {
+		ports := make([]int, 0, len(laneSpecs))
+		for _, spec := range laneSpecs {
+			ports = append(ports, spec.Port)
+		}
+		laneRouter := wrappers.NewLaneRouter(ports, settings.WrapperHost, 30*time.Second)
+		routerServer = &http.Server{
+			Addr: net.JoinHostPort(settings.WrapperHost, strconv.Itoa(settings.WrapperPort)),
+			Handler: wrappers.RouterHandler(laneRouter, func(ctx context.Context) (wrappers.ReadinessView, error) {
+				return wrapperPool.ReadyView(ctx, laneSpecs), nil
+			}),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = routerServer.Shutdown(ctx)
+		}()
+		routerListener, err := net.Listen("tcp", routerServer.Addr)
+		if err != nil {
+			logger.Error("wrapper lane router did not start", "error", err)
+			return 1
+		}
+		go func() {
+			if err := routerServer.Serve(routerListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				publishLog(fmt.Sprintf("wrapper lane router stopped: %v", err))
+			}
+		}()
+	}
+
 	vendorAdapter, err := adapter.New(adapter.Options{
 		Command:     []string{settings.AdapterPython, "-m", "vendor_adapter.app"},
 		SocketPath:  settings.AdapterSocket,
 		StartupWait: 20 * time.Second,
 		StopWait:    10 * time.Second,
-		LogSink:     func(line string) { logger.Info("vendor adapter", "line", line) },
+		LogSink:     func(line string) { logger.Info("vendor adapter", "line", line); publishLog(line) },
 	})
 	if err != nil {
 		logger.Error("vendor adapter configuration error", "error", err)
@@ -89,9 +157,91 @@ func run() int {
 		return cachedLanguage
 	}
 
+	scanCache := library.NewScanCache(settings.LibraryRoots)
+	duplicateCheck := func(ctx context.Context, leaf jobs.Leaf) (string, bool, error) {
+		scan, err := scanCache.Current(ctx)
+		if err != nil {
+			return "", false, err
+		}
+		hit, err := library.FindDuplicate(scan, leaf.AlbumName, leaf.Title, leaf.ArtistName, settings.DedupArtistScope)
+		if err != nil || hit == nil {
+			return "", false, err
+		}
+		return "duplicate:" + strings.Join(hit.Resolved, "|"), true, nil
+	}
+	readinessProbe := func(ctx context.Context) wrappers.Readiness {
+		states := wrapperPool.LaneReadiness(ctx)
+		result := wrappers.Readiness{Kind: "down", Detail: "no wrapper lane is running"}
+		for _, state := range states {
+			if state.Kind == "serving" {
+				return state
+			}
+			if state.Kind == "fatal" {
+				result = state
+			} else if result.Kind != "fatal" && state.Kind == "no-account" {
+				result = state
+			} else if result.Kind != "fatal" && result.Kind != "no-account" {
+				result = state
+			}
+		}
+		return result
+	}
+	publishJob := func(jobID int64) {
+		job, err := store.Get(jobID)
+		if err == nil && job != nil {
+			_ = broker.Publish("jobs", map[string]any{"kind": "job", "job": web.JobPayload(*job)})
+		}
+	}
+
+	jobScheduler := scheduler.New(scheduler.Options{
+		Store: store, Ripper: adapterClient,
+		Expand: func(ctx context.Context, parentURL, codec, language string) ([]jobs.Leaf, error) {
+			return resolver.Expand(ctx, parentURL, codec, language, adapterClient)
+		},
+		Readiness: readinessProbe, Duplicate: duplicateCheck,
+		Concurrency: settings.RipConcurrency, CodecFallback: settings.CodecFallback,
+		NotificationURL: settings.NotifyWebhookURL,
+		Hooks: scheduler.Hooks{
+			PublishJob: publishJob,
+			PublishLog: publishLog,
+			PublishPool: func(running, limit int) {
+				_ = broker.Publish("jobs", map[string]any{"kind": "pool", "ripping": running, "limit": limit})
+			},
+			PublishWrapperProblem: func(problem string) {
+				if problem != "" {
+					publishLog("wrapper problem: " + problem)
+				}
+			},
+		},
+	})
+	if recovered, err := store.RecoverInterrupted(); err == nil && recovered > 0 {
+		publishLog(fmt.Sprintf("recovered %d interrupted job(s) as waiting", recovered))
+	}
+	runtimeCtx, stopRuntime := context.WithCancel(context.Background())
+	schedulerDone := make(chan error, 1)
+	go func() { schedulerDone <- jobScheduler.Run(runtimeCtx) }()
+	defer func() {
+		_ = jobScheduler.StopAndDrain(context.Background())
+		stopRuntime()
+		select {
+		case err := <-schedulerDone:
+			if err != nil {
+				logger.Error("scheduler stopped with an error", "error", err)
+			}
+		case <-time.After(3 * time.Second):
+			logger.Error("scheduler did not stop cleanly")
+		}
+	}()
+
 	server := &http.Server{
-		Addr:              net.JoinHostPort(settings.Bind, strconv.Itoa(settings.Port)),
-		Handler:           web.New(settings, sessions, store, web.Dependencies{Catalog: adapterClient, DefaultLanguage: defaultLanguage}),
+		Addr: net.JoinHostPort(settings.Bind, strconv.Itoa(settings.Port)),
+		Handler: web.New(settings, sessions, store, web.Dependencies{
+			Catalog: adapterClient, DefaultLanguage: defaultLanguage,
+			RememberLeaves: jobScheduler.RememberLeaves, SetPaused: jobScheduler.SetPaused,
+			PublishBatch: func(url string, created, deduplicated []int64) {
+				_ = broker.Publish("jobs", map[string]any{"kind": "batch", "url": url, "created": created, "deduplicated": deduplicated})
+			},
+		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		IdleTimeout:       60 * time.Second,
