@@ -22,7 +22,7 @@ name: build
 
 on:
   pull_request:
-    branches: [master] # build to prove it builds; nothing is pushed
+    branches: [master, go-migration] # build to prove it builds; nothing is pushed
     # Only where a change can move the image. A docs-only or test-only PR builds an
     # image bit-identical to the last one, and skipping that is the whole point.
     # The list is repeated under `push`.

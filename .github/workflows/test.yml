@@ -22,9 +22,9 @@ name: test
 
 on:
   pull_request:
-    branches: [master]
+    branches: [master, go-migration]
   push:
-    branches: [master]
+    branches: [master, go-migration]
   workflow_dispatch:
 
 # A run superseded by a newer push to the same PR is work nobody will read. Cancel it --
