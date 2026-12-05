@@ -264,7 +264,7 @@ a:hover { color: var(--pink-accent); }
 
 table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
 th,
-td { padding: 0.58rem 0.55rem; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+td { padding: 0.58rem 0.55rem; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
 th {
   color: var(--fg-muted);
   font-size: 0.67rem;
@@ -324,7 +324,7 @@ progress:not([value]) { animation: indeterminate 1.2s ease-in-out infinite; }
   font-weight: 700;
   letter-spacing: 0.08em;
 }
-.actions { white-space: nowrap; }
+.actions { white-space: normal; }
 .actions button { margin-right: 0.25rem; padding: 0.24rem 0.48rem; font-size: 0.78rem; }
 .albums { max-height: 34rem; overflow: auto; border-radius: 0.6rem; }
 
