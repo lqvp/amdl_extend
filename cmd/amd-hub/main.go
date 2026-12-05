@@ -221,6 +221,9 @@ func run() int {
 	if recovered, err := store.RecoverInterrupted(); err == nil && recovered > 0 {
 		publishLog(fmt.Sprintf("recovered %d interrupted job(s) as waiting", recovered))
 	}
+	if counts, err := store.Counts(); err == nil && counts["queued"]+counts["waiting"]+counts["running"] == 0 {
+		uiScanCache.RefreshInBackground()
+	}
 	runtimeCtx, stopRuntime := context.WithCancel(context.Background())
 	schedulerDone := make(chan error, 1)
 	go func() { schedulerDone <- jobScheduler.Run(runtimeCtx) }()
