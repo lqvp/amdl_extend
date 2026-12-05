@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -86,6 +87,18 @@ func TestPrepareSocketRefusesRegularFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := prepareSocket(path); err == nil || !strings.Contains(err.Error(), "not a socket") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestPrepareSocketRefusesLiveSocket(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "adapter.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	if err := prepareSocket(path); err == nil || !strings.Contains(err.Error(), "already serving") {
 		t.Fatalf("err=%v", err)
 	}
 }
