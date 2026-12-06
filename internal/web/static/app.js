@@ -319,6 +319,7 @@ async function submitJobs(event) {
   const batches = splitJobBatches(urls, settings);
   const totals = {created: 0, deduplicated: 0, rejected: 0, problems: 0};
   const problemURLs = new Set();
+  const problemDetails = [];
   state.enqueueingJobs = true;
   const submit = document.querySelector('.queue-submit');
   if (submit) submit.disabled = true;
@@ -332,10 +333,14 @@ async function submitJobs(event) {
       totals.rejected += result.rejected?.length || 0;
       const problems = result.problems || [];
       totals.problems += problems.length;
-      for (const problem of problems) if (problem.url) problemURLs.add(problem.url);
+      for (const problem of problems) {
+        if (problem.url) problemURLs.add(problem.url);
+        if (problem.detail && !problemDetails.includes(problem.detail)) problemDetails.push(problem.detail);
+      }
     }
     state.addForm.urls = problemURLs.size ? [...problemURLs].join('\n') : '';
-    updateEnqueueMessage(`created ${totals.created}, deduplicated ${totals.deduplicated}, rejected ${totals.rejected}${totals.problems ? `; ${totals.problems} problem URL(s) kept below` : ''}`);
+    const problemSummary = totals.problems ? `; ${totals.problems} problem URL(s) kept below${problemDetails.length ? `; first problem: ${problemDetails[0]}` : ''}` : '';
+    updateEnqueueMessage(`created ${totals.created}, deduplicated ${totals.deduplicated}, rejected ${totals.rejected}${problemSummary}`);
   } catch (error) {
     updateEnqueueMessage(`stopped after created ${totals.created}, deduplicated ${totals.deduplicated}, rejected ${totals.rejected}: ${error.message || error}`);
     showError(error);
