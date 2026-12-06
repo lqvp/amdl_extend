@@ -64,7 +64,7 @@ session cookie:
 
 | method/path | contract |
 |---|---|
-| `POST /api/jobs` | body `{urls[], codec, language?, force?}`。各URLを独立にexpandし、1件の失敗で他URLを捨てない。応答は `{created[], skipped[], deduplicated[], rejected[], problems?}`。`skipped`はenqueue時点では常に空。問題があり一部でもqueuedなら200、何もqueuedできず問題があるなら400で最初の`detail`/`url`を添える。 |
+| `POST /api/jobs` | body `{urls[], codec, language?, force?}`。`urls`は1回最大500件、bodyは128KiBまで。超過時は413。各URLを独立にexpandし、1件の失敗で他URLを捨てない。応答は `{created[], skipped[], deduplicated[], rejected[], problems?}`。`skipped`はenqueue時点では常に空。問題があり一部でもqueuedなら200、何もqueuedできず問題があるなら400で最初の`detail`/`url`を添える。 |
 | `GET /api/jobs` | 通常はbounded queue window: `{jobs[], history_has_more, history_before_id, counts, active_has_more, active_after_id}`。`status`または`parent`指定時はunbounded list `{jobs[]}`。 |
 | `GET /api/jobs/active` | active rowのid cursor page `{jobs[], has_more, after_id}`。limitは1..5000。 |
 | `GET /api/jobs/counts` | `{counts}`。countsにはstatus別件数と`total`。 |
