@@ -53,6 +53,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS job_active_dedupe
 
 const statusIndexSQL = "CREATE INDEX IF NOT EXISTS job_status ON job(status, id)"
 
+const urlAdamIndexSQL = "CREATE INDEX IF NOT EXISTS job_url_adam ON job(url, adam_id)"
+
 const jobColumns = "id, url, url_type, adam_id, title, codec, language, force, status, skip_reason, parent_id, progress, bytes_done, bytes_total, duration_ms, error, created_at, started_at, finished_at"
 
 type StoreError struct{ message string }
@@ -177,6 +179,7 @@ func Open(path string) (*Store, error) {
 		jobTableSQL,
 		dedupeIndexSQL,
 		statusIndexSQL,
+		urlAdamIndexSQL,
 	}
 	for _, statement := range statements {
 		if _, err := db.Exec(statement); err != nil {
@@ -848,20 +851,29 @@ func (store *Store) SetDuration(jobID int64, durationMS *int64) error {
 }
 
 func (store *Store) SetDurations(parentURL string, durations map[string]int64) (int64, error) {
+	tx, err := store.db.Begin()
+	if err != nil {
+		return 0, err
+	}
 	var updated int64
 	for adamID, duration := range durations {
 		if adamID == "" || duration == 0 {
 			continue
 		}
-		result, err := store.db.Exec("UPDATE job SET duration_ms = ? WHERE url = ? AND adam_id = ? AND duration_ms IS NULL", duration, parentURL, adamID)
+		result, err := tx.Exec("UPDATE job SET duration_ms = ? WHERE url = ? AND adam_id = ? AND duration_ms IS NULL", duration, parentURL, adamID)
 		if err != nil {
-			return updated, err
+			_ = tx.Rollback()
+			return 0, err
 		}
 		count, err := result.RowsAffected()
 		if err != nil {
-			return updated, err
+			_ = tx.Rollback()
+			return 0, err
 		}
 		updated += count
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
 	}
 	return updated, nil
 }
