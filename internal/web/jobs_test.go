@@ -187,6 +187,18 @@ func TestCreateJobsQueuesValidURLsAndKeepsFailuresIsolated(t *testing.T) {
 	}
 }
 
+func TestCreateJobsTooLargeBodyIsRequestEntityTooLarge(t *testing.T) {
+	server, _, cookie := newCreateServer(t)
+	body := `{"urls":["` + strings.Repeat("a", 128*1024) + `"],"codec":"alac"}`
+	response := postJobs(t, server, cookie, body)
+	if response.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	if !strings.Contains(response.Body.String(), "too large") {
+		t.Fatalf("body=%s", response.Body.String())
+	}
+}
+
 func TestCreateJobsDeduplicatesAndValidatesInput(t *testing.T) {
 	server, _, cookie := newCreateServer(t)
 	valid := `{"urls":["https://music.apple.com/jp/song/song/123"],"codec":"alac"}`

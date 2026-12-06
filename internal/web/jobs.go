@@ -575,7 +575,12 @@ func (server *Server) createJobs(writer http.ResponseWriter, request *http.Reque
 	}
 	var body createJobsBody
 	if err := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 128*1024)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
-		writeError(writer, 400, "request body must be a JSON object", nil)
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(writer, http.StatusRequestEntityTooLarge, "request body is too large; split the URLs into chunks of at most 500 at a time", nil)
+		} else {
+			writeError(writer, 400, "request body must be a JSON object", nil)
+		}
 		return
 	}
 	if len(body.URLs) == 0 {

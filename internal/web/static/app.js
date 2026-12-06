@@ -8,6 +8,8 @@ const state = {
   ws: null,
   stats: null,
   addForm: {urls: '', codec: 'alac', language: '', force: false},
+  enqueueingJobs: false,
+  enqueueMessage: '',
   activeHasMore: false,
   activeAfterId: '',
   history: [],
@@ -39,7 +41,11 @@ async function api(path, options = {}) {
   const text = await response.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
-  if (!response.ok) throw new Error((data && data.detail) || response.statusText);
+  if (!response.ok) {
+    const error = new Error((data && data.detail) || response.statusText);
+    error.data = data;
+    throw error;
+  }
   return data;
 }
 const post = (path, body) => api(path, {method: 'POST', body: body == null ? null : JSON.stringify(body)});
@@ -177,7 +183,7 @@ function renderQueue() {
           <label class="field"><span>Codec</span><select id="codec"><option>alac</option><option>aac</option><option>aac-legacy</option><option>ec3</option><option>ac3</option><option>aac-binaural</option><option>aac-downmix</option></select></label>
           <label class="field"><span>Language</span><input id="language" placeholder="auto"></label>
           <label class="check-field"><input id="force" type="checkbox"> force existing files</label>
-          <button class="primary queue-submit">Queue downloads</button>
+          <button class="primary queue-submit" ${state.enqueueingJobs ? 'disabled' : ''}>${state.enqueueingJobs ? 'Queueing…' : 'Queue downloads'}</button>
         </div>
         <div class="queue-actions">
           <button type="button" id="pause">${snapshot.queue_paused ? 'Resume queue' : 'Pause queue'}</button>
@@ -192,7 +198,7 @@ function renderQueue() {
           <a href="/api/jobs/export?kind=history&format=csv">history CSV</a>
           <a href="/api/jobs/export?kind=history&format=json">history JSON</a>
         </div>
-        <div class="muted field-wide" id="enqueue-result"></div>
+        <div class="muted field-wide" id="enqueue-result">${esc(state.enqueueMessage)}</div>
       </form>
     </section>
     <section class="panel mt">
@@ -257,20 +263,58 @@ function scheduleQueueRender() {
   }, 100);
 }
 
+const JOB_URL_BATCH_SIZE = 500;
+
+function updateEnqueueMessage(message) {
+  state.enqueueMessage = message;
+  const element = document.getElementById('enqueue-result');
+  if (element) element.textContent = message;
+}
+
+async function postJobsBatch(urls) {
+  const body = {urls, codec: state.addForm.codec, language: state.addForm.language, force: state.addForm.force};
+  try {
+    return await post('/api/jobs', body);
+  } catch (error) {
+    if (error.data && Array.isArray(error.data.problems)) return error.data;
+    throw error;
+  }
+}
+
 async function submitJobs(event) {
   event.preventDefault();
+  if (state.enqueueingJobs) return;
   syncAddForm();
   const urls = state.addForm.urls.split('\n').map(value => value.trim()).filter(Boolean);
   if (!urls.length) return;
+
+  const batches = [];
+  for (let index = 0; index < urls.length; index += JOB_URL_BATCH_SIZE) batches.push(urls.slice(index, index + JOB_URL_BATCH_SIZE));
+  const totals = {created: 0, deduplicated: 0, rejected: 0, problems: 0};
+  const problemURLs = new Set();
+  state.enqueueingJobs = true;
+  const submit = document.querySelector('.queue-submit');
+  if (submit) submit.disabled = true;
+
   try {
-    const result = await post('/api/jobs', {urls, codec: state.addForm.codec, language: state.addForm.language, force: state.addForm.force});
-    const problems = result.problems || [];
-    state.addForm.urls = problems.length ? [...new Set(problems.map(problem => problem.url).filter(Boolean))].join('\n') : '';
-    const element = document.getElementById('enqueue-result');
-    if (element) element.textContent = `created ${result.created?.length || 0}, deduplicated ${result.deduplicated?.length || 0}, rejected ${result.rejected?.length || 0}${problems.length ? `; ${problems.length} problem URL(s) kept below` : ''}`;
-    renderQueue();
+    for (const [index, batch] of batches.entries()) {
+      updateEnqueueMessage(`queueing batch ${index + 1}/${batches.length} (${batch.length} URLs)…`);
+      const result = await postJobsBatch(batch);
+      totals.created += result.created?.length || 0;
+      totals.deduplicated += result.deduplicated?.length || 0;
+      totals.rejected += result.rejected?.length || 0;
+      const problems = result.problems || [];
+      totals.problems += problems.length;
+      for (const problem of problems) if (problem.url) problemURLs.add(problem.url);
+    }
+    state.addForm.urls = problemURLs.size ? [...problemURLs].join('\n') : '';
+    updateEnqueueMessage(`created ${totals.created}, deduplicated ${totals.deduplicated}, rejected ${totals.rejected}${totals.problems ? `; ${totals.problems} problem URL(s) kept below` : ''}`);
   } catch (error) {
+    updateEnqueueMessage(`stopped after created ${totals.created}, deduplicated ${totals.deduplicated}, rejected ${totals.rejected}: ${error.message || error}`);
     showError(error);
+  } finally {
+    state.enqueueingJobs = false;
+    if (state.tab === 'queue') renderQueue();
   }
 }
 
