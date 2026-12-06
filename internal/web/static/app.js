@@ -178,11 +178,11 @@ function renderQueue() {
     <section class="panel stack mt">
       <h2>Add downloads</h2>
       <form id="add-form" class="add-form">
-        <textarea id="urls" placeholder="Apple Music URLs, one per line"></textarea>
+        <textarea id="urls" placeholder="Apple Music URLs, one per line" ${state.enqueueingJobs ? 'disabled' : ''}></textarea>
         <div class="form-side">
-          <label class="field"><span>Codec</span><select id="codec"><option>alac</option><option>aac</option><option>aac-legacy</option><option>ec3</option><option>ac3</option><option>aac-binaural</option><option>aac-downmix</option></select></label>
-          <label class="field"><span>Language</span><input id="language" placeholder="auto"></label>
-          <label class="check-field"><input id="force" type="checkbox"> force existing files</label>
+          <label class="field"><span>Codec</span><select id="codec" ${state.enqueueingJobs ? 'disabled' : ''}><option>alac</option><option>aac</option><option>aac-legacy</option><option>ec3</option><option>ac3</option><option>aac-binaural</option><option>aac-downmix</option></select></label>
+          <label class="field"><span>Language</span><input id="language" placeholder="auto" ${state.enqueueingJobs ? 'disabled' : ''}></label>
+          <label class="check-field"><input id="force" type="checkbox" ${state.enqueueingJobs ? 'disabled' : ''}> force existing files</label>
           <button class="primary queue-submit" ${state.enqueueingJobs ? 'disabled' : ''}>${state.enqueueingJobs ? 'Queueing…' : 'Queue downloads'}</button>
         </div>
         <div class="queue-actions">
@@ -271,8 +271,8 @@ function updateEnqueueMessage(message) {
   if (element) element.textContent = message;
 }
 
-async function postJobsBatch(urls) {
-  const body = {urls, codec: state.addForm.codec, language: state.addForm.language, force: state.addForm.force};
+async function postJobsBatch(urls, settings) {
+  const body = {urls, codec: settings.codec, language: settings.language, force: settings.force};
   try {
     return await post('/api/jobs', body);
   } catch (error) {
@@ -288,6 +288,7 @@ async function submitJobs(event) {
   const urls = state.addForm.urls.split('\n').map(value => value.trim()).filter(Boolean);
   if (!urls.length) return;
 
+  const settings = {codec: state.addForm.codec, language: state.addForm.language, force: state.addForm.force};
   const batches = [];
   for (let index = 0; index < urls.length; index += JOB_URL_BATCH_SIZE) batches.push(urls.slice(index, index + JOB_URL_BATCH_SIZE));
   const totals = {created: 0, deduplicated: 0, rejected: 0, problems: 0};
@@ -299,7 +300,7 @@ async function submitJobs(event) {
   try {
     for (const [index, batch] of batches.entries()) {
       updateEnqueueMessage(`queueing batch ${index + 1}/${batches.length} (${batch.length} URLs)…`);
-      const result = await postJobsBatch(batch);
+      const result = await postJobsBatch(batch, settings);
       totals.created += result.created?.length || 0;
       totals.deduplicated += result.deduplicated?.length || 0;
       totals.rejected += result.rejected?.length || 0;
