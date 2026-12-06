@@ -264,6 +264,34 @@ function scheduleQueueRender() {
 }
 
 const JOB_URL_BATCH_SIZE = 500;
+const JOB_REQUEST_BATCH_BYTES = 120 * 1024;
+
+function textBytes(value) {
+  return new TextEncoder().encode(value).length;
+}
+
+function jobsBody(urls, settings) {
+  return {urls, codec: settings.codec, language: settings.language, force: settings.force};
+}
+
+function splitJobBatches(urls, settings) {
+  const baseBytes = textBytes(JSON.stringify(jobsBody([], settings)));
+  const batches = [];
+  let batch = [];
+  let batchBytes = baseBytes;
+  for (const url of urls) {
+    const urlBytes = textBytes(JSON.stringify(url)) + 1;
+    if (batch.length && (batch.length >= JOB_URL_BATCH_SIZE || batchBytes + urlBytes > JOB_REQUEST_BATCH_BYTES)) {
+      batches.push(batch);
+      batch = [];
+      batchBytes = baseBytes;
+    }
+    batch.push(url);
+    batchBytes += urlBytes;
+  }
+  if (batch.length) batches.push(batch);
+  return batches;
+}
 
 function updateEnqueueMessage(message) {
   state.enqueueMessage = message;
@@ -272,9 +300,8 @@ function updateEnqueueMessage(message) {
 }
 
 async function postJobsBatch(urls, settings) {
-  const body = {urls, codec: settings.codec, language: settings.language, force: settings.force};
   try {
-    return await post('/api/jobs', body);
+    return await post('/api/jobs', jobsBody(urls, settings));
   } catch (error) {
     if (error.data && Array.isArray(error.data.problems)) return error.data;
     throw error;
@@ -289,8 +316,7 @@ async function submitJobs(event) {
   if (!urls.length) return;
 
   const settings = {codec: state.addForm.codec, language: state.addForm.language, force: state.addForm.force};
-  const batches = [];
-  for (let index = 0; index < urls.length; index += JOB_URL_BATCH_SIZE) batches.push(urls.slice(index, index + JOB_URL_BATCH_SIZE));
+  const batches = splitJobBatches(urls, settings);
   const totals = {created: 0, deduplicated: 0, rejected: 0, problems: 0};
   const problemURLs = new Set();
   state.enqueueingJobs = true;
