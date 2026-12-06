@@ -460,3 +460,43 @@ func TestListValidationAndFilters(t *testing.T) {
 		t.Fatal("bad status accepted")
 	}
 }
+
+func TestSetDurationsBackfillsOnceAndIndexExists(t *testing.T) {
+	store := openTestStore(t)
+	parentURL := "https://music.apple.com/jp/album/x"
+	result, err := store.CreateBatch(parentURL, "album", []Leaf{leaf("1", "alac"), leaf("2", "alac")}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Created) != 2 {
+		t.Fatalf("created = %#v", result)
+	}
+	updated, err := store.SetDurations(parentURL, map[string]int64{"1": 1000, "2": 2000, "": 3000, "3": 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated != 2 {
+		t.Fatalf("updated = %d", updated)
+	}
+	updated, err = store.SetDurations(parentURL, map[string]int64{"1": 1000, "2": 2000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated != 0 {
+		t.Fatalf("second update = %d", updated)
+	}
+	for index, jobID := range result.Created {
+		job, err := store.Get(jobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := int64((index + 1) * 1000)
+		if job.DurationMS == nil || *job.DurationMS != want {
+			t.Fatalf("job = %#v", job)
+		}
+	}
+	var indexName string
+	if err := store.db.QueryRow("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'job_url_adam'").Scan(&indexName); err != nil {
+		t.Fatal(err)
+	}
+}
