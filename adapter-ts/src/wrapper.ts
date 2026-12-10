@@ -83,8 +83,8 @@ async function discardLegacyPlaybackAccount(manager: Manager, username: string):
   for (const summary of manager.listAccounts()) {
     if (summary.username?.trim().toLowerCase() !== wanted) continue;
     const exported = manager.exportAccount(summary.id);
-    const userAgent = exported.device.user_agent || exported.session.userAgent || "";
-    if (userAgent && !userAgent.includes("(dt:66)")) {
+    const userAgents = [exported.device.user_agent, exported.session.userAgent].filter((value): value is string => Boolean(value?.trim()));
+    if (userAgents.some((value) => !value.includes("(dt:66)"))) {
       await manager.removeAccount(summary.id);
       console.log("removed incompatible pre-dt66 amcore account state; provisioning a fresh device identity");
     }
