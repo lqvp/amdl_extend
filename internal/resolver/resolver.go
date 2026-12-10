@@ -1,6 +1,6 @@
 // Package resolver expands Apple Music URLs into individual leaves through the
-// vendor adapter's catalogue API. Pagination and ordering semantics mirror the
-// Python hub because the queue depends on them.
+// vendor adapter's catalogue API. Pagination and ordering semantics are part
+// of the queue's compatibility contract.
 package resolver
 
 import (
@@ -62,7 +62,7 @@ func ParseAppleMusicURL(raw string) *ParsedURL {
 		}
 	}
 	switch kind {
-	case "song", "album", "playlist", "artist", "music-video":
+	case "song", "album", "playlist", "artist":
 		return &ParsedURL{URL: raw, Storefront: storefront, Type: kind, ID: id}
 	default:
 		return nil
@@ -216,7 +216,7 @@ func trackLeaf(track any, codec, language, storefront, containerURL, albumName, 
 	return jobs.Leaf{
 		AdamID: adamID, Title: title, AlbumName: albumName, ArtistName: artistName,
 		Codec: codec, Language: language, URL: trackURL, Storefront: storefront,
-		IsMusicVideo: text(object["type"]) == "music-videos", DurationMS: durationMS(attributes["durationInMillis"]),
+		DurationMS: durationMS(attributes["durationInMillis"]),
 	}, nil
 }
 
@@ -330,14 +330,6 @@ func songLeaves(ctx context.Context, parsed *ParsedURL, codec, language string, 
 	}}, nil
 }
 
-func videoLeaf(parsed *ParsedURL, codec, language string) (jobs.Leaf, error) {
-	adamID, err := required(parsed.ID, "music video", parsed.URL, "")
-	if err != nil {
-		return jobs.Leaf{}, err
-	}
-	return jobs.Leaf{AdamID: adamID, Codec: codec, Language: language, URL: parsed.URL, Storefront: parsed.Storefront, IsMusicVideo: true}, nil
-}
-
 func expandParsed(ctx context.Context, parsed *ParsedURL, codec, language string, catalog Catalog) ([]jobs.Leaf, error) {
 	switch parsed.Type {
 	case "album":
@@ -348,9 +340,6 @@ func expandParsed(ctx context.Context, parsed *ParsedURL, codec, language string
 		return playlistLeaves(ctx, parsed, codec, language, catalog)
 	case "artist":
 		return artistLeaves(ctx, parsed, codec, language, catalog)
-	case "music-video":
-		leaf, err := videoLeaf(parsed, codec, language)
-		return []jobs.Leaf{leaf}, err
 	default:
 		return nil, ResolveError{fmt.Sprintf("%s parsed as %q, which is not a supported Apple Music URL kind", parsed.URL, parsed.Type)}
 	}
@@ -451,7 +440,7 @@ func Expand(ctx context.Context, rawURL, codec, language string, catalog Catalog
 }
 
 func ParentTypes() []string {
-	values := []string{"song", "album", "artist", "playlist", "music-video"}
+	values := []string{"song", "album", "artist", "playlist"}
 	sort.Strings(values)
 	return values
 }

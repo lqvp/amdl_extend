@@ -58,7 +58,7 @@ function renderShell() {
       <nav class="tabs">
         <button data-tab="queue">Queue</button>
         <button data-tab="library">Library</button>
-        <button data-tab="wrapper">Wrapper</button>
+        <button data-tab="wrapper">Account</button>
       </nav>
       <form class="logout" method="post" action="/logout"><button>Log out</button></form>
     </div></header>
@@ -102,7 +102,7 @@ function progressText(job) {
   const progress = hasProgress ? job.progress : 0;
   if (!hasProgress) {
     if (job.status === 'queued') return 'waiting in queue';
-    if (job.status === 'waiting') return 'waiting for wrapper';
+    if (job.status === 'waiting') return 'waiting for Apple account';
     if (job.status === 'running') return job.bytes_done ? `${bytes(job.bytes_done)} downloaded` : 'starting download';
     return '';
   }
@@ -180,7 +180,7 @@ function renderQueue() {
       <form id="add-form" class="add-form">
         <textarea id="urls" placeholder="Apple Music URLs, one per line" ${state.enqueueingJobs ? 'disabled' : ''}></textarea>
         <div class="form-side">
-          <label class="field"><span>Codec</span><select id="codec" ${state.enqueueingJobs ? 'disabled' : ''}><option>alac</option><option>aac</option><option>aac-legacy</option><option>ec3</option><option>ac3</option><option>aac-binaural</option><option>aac-downmix</option></select></label>
+          <label class="field"><span>Codec</span><select id="codec" ${state.enqueueingJobs ? 'disabled' : ''}><option>alac</option><option>aac</option><option>ec3</option><option>ac3</option><option>aac-binaural</option><option>aac-downmix</option></select></label>
           <label class="field"><span>Language</span><input id="language" placeholder="auto" ${state.enqueueingJobs ? 'disabled' : ''}></label>
           <label class="check-field"><input id="force" type="checkbox" ${state.enqueueingJobs ? 'disabled' : ''}> force existing files</label>
           <button class="primary queue-submit" ${state.enqueueingJobs ? 'disabled' : ''}>${state.enqueueingJobs ? 'Queueing…' : 'Queue downloads'}</button>
@@ -418,27 +418,19 @@ async function renderLibrary() {
 
 async function renderWrapper() {
   const main = document.getElementById('main');
-  main.innerHTML = '<div class="panel">Loading wrapper…</div>';
+  main.innerHTML = '<div class="panel">Loading account…</div>';
   try {
-    const [status, lanes] = await Promise.all([api('/api/status'), api('/api/wrapper/lanes')]);
+    const status = await api('/api/status');
     const wrapper = status.wrapper;
-    const laneHtml = (lanes.lanes || []).map(lane => `<div class="lane">
-      <div><b>${esc(lane.id)}</b> <span class="pill">${lane.ready ? 'ready' : esc(lane.problem || 'not ready')}</span></div>
-      <div class="muted small">port ${lane.port} · device ${esc(lane.device_id || 'default')} ${lane.reason ? `· ${esc(lane.reason)}` : ''}</div>
-      ${lane.detail ? `<div class="warn small">${esc(lane.detail)}</div>` : ''}
-      <div class="row"><button data-lane-action="start" data-lane="${lane.index}">Start</button><button data-lane-action="stop" data-lane="${lane.index}">Stop</button><button data-lane-action="restart" data-lane="${lane.index}">Restart</button></div>
-      <form class="row" data-lane-form="${lane.index}"><input name="username" autocomplete="username" placeholder="Apple ID"><input name="password" type="password" autocomplete="current-password" placeholder="Password"><button>Log in</button></form>
-    </div>`).join('');
     main.innerHTML = `
       <section class="panel stack">
-        <div class="row"><h2 class="grow">Wrapper</h2><button id="wstart">Start all</button><button id="wstop">Stop all</button><button id="wrestart">Restart all</button></div>
+        <div class="row"><h2 class="grow">Apple account</h2><button id="wstart">Start</button><button id="wstop">Stop</button><button id="wrestart">Restart</button></div>
         <div>${wrapper.ready ? '<span class="ok">ready</span>' : `<span class="warn">${esc(wrapper.problem || 'not ready')}</span>`} <span class="muted">${esc((wrapper.regions || []).join(', '))}</span></div>
         ${wrapper.detail ? `<div class="warn">${esc(wrapper.detail)}</div>` : ''}
         <div class="muted">pool ${status.pool.ripping}/${status.pool.limit} · queue paused: ${status.queue_paused ? 'yes' : 'no'}</div>
-        <form id="login" class="row"><input id="user" autocomplete="username" placeholder="Apple ID"><input id="pass" type="password" autocomplete="current-password" placeholder="Password"><button>Log in lane 0</button></form>
-        <form id="twofa" class="row"><input id="code" inputmode="numeric" placeholder="2FA code"><button>Submit lane 0 2FA</button></form>
-      </section>
-      <section class="panel mt"><h2>Lanes</h2>${laneHtml}</section>`;
+        <form id="login" class="row"><input id="user" autocomplete="username" placeholder="Apple ID"><input id="pass" type="password" autocomplete="current-password" placeholder="Password"><button>Log in</button></form>
+        <form id="twofa" class="row"><input id="code" inputmode="numeric" placeholder="2FA code"><button>Submit 2FA</button></form>
+      </section>`;
 
     document.getElementById('wstart').onclick = () => post('/api/wrapper/start').then(renderWrapper).catch(showError);
     document.getElementById('wstop').onclick = () => post('/api/wrapper/stop').then(renderWrapper).catch(showError);
@@ -451,8 +443,6 @@ async function renderWrapper() {
         renderWrapper();
       } catch (error) { showError(error); }
     };
-    for (const button of document.querySelectorAll('[data-lane-action]')) button.onclick = () => post(`/api/wrapper/lanes/${button.dataset.lane}/${button.dataset.laneAction}`).then(renderWrapper).catch(showError);
-    for (const form of document.querySelectorAll('[data-lane-form]')) form.onsubmit = submitLaneLogin;
   } catch (error) {
     main.innerHTML = `<div class="panel bad">${esc(error.message)}</div>`;
   }
@@ -469,27 +459,6 @@ async function submitLaneZeroLogin(event) {
   try {
     const result = await post('/api/wrapper/login', {username, password});
     alert(result.challenge_id ? '2FA required' : 'login finished');
-    renderWrapper();
-  } catch (error) { showError(error); }
-}
-
-async function submitLaneLogin(event) {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const lane = form.dataset.laneForm;
-  const data = new FormData(form);
-  const username = String(data.get('username') || '');
-  const password = String(data.get('password') || '');
-  if (!username.trim() || !password) {
-    alert('Apple ID and password are required');
-    return;
-  }
-  try {
-    const result = await post(`/api/wrapper/lanes/${lane}/login`, {username, password});
-    if (result.challenge_id) {
-      const code = prompt('2FA code');
-      if (code) await post(`/api/wrapper/lanes/${lane}/login/2fa`, {code});
-    }
     renderWrapper();
   } catch (error) { showError(error); }
 }
@@ -599,7 +568,7 @@ async function health() {
   try {
     const status = await api('/api/status');
     const element = document.getElementById('health');
-    element.innerHTML = status.wrapper.ready ? '' : `<div class="banner">${esc(status.wrapper.detail || 'wrapper is not ready')}</div>`;
+    element.innerHTML = status.wrapper.ready ? '' : `<div class="banner">${esc(status.wrapper.detail || 'Apple account is not ready')}</div>`;
   } catch {}
 }
 

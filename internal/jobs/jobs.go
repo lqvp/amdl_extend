@@ -19,7 +19,7 @@ const (
 var (
 	ActiveStatuses   = []string{"queued", "waiting", "running"}
 	TerminalStatuses = []string{"done", "failed", "skipped", "cancelled"}
-	ParentTypes      = []string{"song", "album", "artist", "playlist", "music-video"}
+	ParentTypes      = []string{"song", "album", "artist", "playlist"}
 	MarkableFields   = []string{"progress", "bytes_done", "bytes_total", "skip_reason", "error"}
 )
 
@@ -88,16 +88,15 @@ func (err *IllegalTransition) Error() string {
 }
 
 type Leaf struct {
-	AdamID       string
-	Title        string
-	AlbumName    string
-	ArtistName   string
-	Codec        string
-	Language     string
-	URL          string
-	Storefront   string
-	IsMusicVideo bool
-	DurationMS   *int64
+	AdamID     string
+	Title      string
+	AlbumName  string
+	ArtistName string
+	Codec      string
+	Language   string
+	URL        string
+	Storefront string
+	DurationMS *int64
 }
 
 type Job struct {
@@ -431,22 +430,6 @@ func (store *Store) ResumeWaiting() (int64, error) {
 		return 0, err
 	}
 	return result.RowsAffected()
-}
-
-func (store *Store) SwitchCodec(jobID int64, codec string) error {
-	var status string
-	err := store.db.QueryRow("SELECT status FROM job WHERE id = ?", jobID).Scan(&status)
-	if errors.Is(err, sql.ErrNoRows) {
-		return &NotFound{JobID: jobID}
-	}
-	if err != nil {
-		return err
-	}
-	if status != "running" {
-		return &IllegalTransition{JobID: jobID, From: status, To: "queued", Reason: fmt.Sprintf("job %d is %q, not 'running'; a codec fallback is for the rip that just failed", jobID, status)}
-	}
-	_, err = store.db.Exec("UPDATE job SET codec = ?, status = 'queued', started_at = NULL, progress = NULL, bytes_done = NULL, bytes_total = NULL, error = NULL WHERE id = ?", codec, jobID)
-	return err
 }
 
 func (store *Store) RecoverInterrupted() (int64, error) {

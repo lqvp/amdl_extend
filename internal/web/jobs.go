@@ -506,7 +506,7 @@ func (server *Server) exportJobs(writer http.ResponseWriter, request *http.Reque
 	_, _ = writer.Write(body.Bytes())
 }
 
-var acceptedCodecs = map[string]bool{"alac": true, "ec3": true, "ac3": true, "aac-binaural": true, "aac-downmix": true, "aac": true, "aac-legacy": true}
+var acceptedCodecs = map[string]bool{"alac": true, "ec3": true, "ac3": true, "aac-binaural": true, "aac-downmix": true, "aac": true}
 
 type createJobsBody struct {
 	URLs     []string `json:"urls"`
@@ -584,7 +584,7 @@ func (server *Server) createJobs(writer http.ResponseWriter, request *http.Reque
 		return
 	}
 	if len(body.URLs) == 0 {
-		writeError(writer, 400, "no URLs were given, so there is nothing to queue. `urls` is a list of Apple Music links -- a song, album, playlist, artist or music video.", nil)
+		writeError(writer, 400, "no URLs were given, so there is nothing to queue. `urls` is a list of Apple Music links -- a song, album, playlist or artist.", nil)
 		return
 	}
 	if len(body.URLs) > 500 {
@@ -592,7 +592,7 @@ func (server *Server) createJobs(writer http.ResponseWriter, request *http.Reque
 		return
 	}
 	if !acceptedCodecs[body.Codec] {
-		writeError(writer, 400, fmt.Sprintf("codec %q is not one this client can rip (aac, aac-binaural, aac-downmix, aac-legacy, ac3, alac, ec3).", body.Codec), nil)
+		writeError(writer, 400, fmt.Sprintf("codec %q is not one this client can rip (aac, aac-binaural, aac-downmix, ac3, alac, ec3).", body.Codec), nil)
 		return
 	}
 	if server.deps.Catalog == nil {

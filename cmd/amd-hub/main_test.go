@@ -76,3 +76,16 @@ func TestCheckDuplicateUsesTheRenderedOutputFilename(t *testing.T) {
 		t.Fatal("duplicate without evidence paths")
 	}
 }
+
+func TestAdapterSelectionIsAlwaysTheTypeScriptAdapterAndWrapperShim(t *testing.T) {
+	settings := &config.Settings{
+		AdapterNode: "/node", AdapterTSEntry: "/adapter/server.js", AdapterTSWrapper: "/adapter/wrapper.js",
+	}
+	command := adapterCommandFor(settings)
+	if len(command) != 2 || command[0] != "/node" || command[1] != "/adapter/server.js" {
+		t.Fatalf("adapter command = %#v", command)
+	}
+	if got := wrapperBinaryFor(settings); got != "/adapter/wrapper.js" {
+		t.Fatalf("wrapper binary = %q", got)
+	}
+}

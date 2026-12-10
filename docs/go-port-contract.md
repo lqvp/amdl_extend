@@ -1,7 +1,9 @@
 # Go移植 contract v1
 
-Status: Phase 0 baseline  
+Status: superseded historical baseline  
 Date: 2026-12-05
+
+> Superseded by the amcore-hiro-ts migration: codec fallback, music-video support and the Python vendor adapter contract described below are no longer supported behavior. This document is retained only as migration history and is not the current deployment contract.
 
 この文書は、現行Python hubのうち **Go版が再現しなければならない挙動**を固定する。対象はamdl_extend固有の `hub/` だけで、`AppleMusicDecrypt` と `wrapper` 自体の内部実装は対象外。vendor adapter protocolはPR #3で実装済みのものを起点にする。
 

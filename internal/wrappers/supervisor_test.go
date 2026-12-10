@@ -16,42 +16,35 @@ import (
 func fakeWrapper(t *testing.T, regions string) string {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.Mkdir(filepath.Join(dir, "rootfs"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	script := fmt.Sprintf(`#!/usr/bin/env python3
-import argparse, json, time, os, sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
-p=argparse.ArgumentParser()
-p.add_argument('--login', nargs='?')
-p.add_argument('--code-from-file', action='store_true')
-p.add_argument('--base-dir')
-p.add_argument('--host')
-p.add_argument('--port', type=int)
-p.add_argument('--device-info')
-a=p.parse_args()
-if a.login is not None:
-    print('credentials were '+a.login, flush=True)
-    print('2FA: true', flush=True)
-    time.sleep(30)
-    sys.exit(0)
-class H(BaseHTTPRequestHandler):
-    def do_GET(self):
-        body=json.dumps({'code':0,'msg':'SUCCESS','data':{'regions':%s}}).encode()
-        self.send_response(200); self.send_header('content-type','application/json'); self.send_header('content-length',str(len(body))); self.end_headers(); self.wfile.write(body)
-    def log_message(self,*args): pass
-HTTPServer((a.host,a.port),H).serve_forever()
+	script := fmt.Sprintf(`#!/usr/bin/env node
+const http = require('node:http');
+const args = process.argv.slice(2);
+function option(name) {
+  const index = args.indexOf(name);
+  return index >= 0 && index + 1 < args.length ? args[index + 1] : '';
+}
+if (args.includes('--login')) {
+  console.log('credentials were ' + option('--login'));
+  console.log('2FA: true');
+  setTimeout(() => process.exit(0), 30000);
+} else {
+  const body = JSON.stringify({code: 0, msg: 'SUCCESS', data: {regions: %s}});
+  http.createServer((request, response) => {
+    response.writeHead(200, {'content-type': 'application/json', 'content-length': Buffer.byteLength(body)});
+    response.end(body);
+  }).listen(Number(option('--port')), option('--host'));
+}
 `, regions)
-	binary := filepath.Join(dir, "wrapper-lite-rootless")
+	binary := filepath.Join(dir, "wrapper-shim")
 	if err := os.WriteFile(binary, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return binary
 }
 
-func testSupervisor(binary string, port int, lines *[]string) *Supervisor {
+func testSupervisor(binary, baseDir string, port int, lines *[]string) *Supervisor {
 	return NewSupervisor(SupervisorOptions{
-		Binary: binary, BaseDir: "/data", Host: "127.0.0.1", Port: port,
+		Binary: binary, BaseDir: baseDir, Host: "127.0.0.1", Port: port,
 		StartupTimeout: 3 * time.Second, MaxRestarts: 1,
 		LogSink: func(line string) { *lines = append(*lines, line) },
 	})
@@ -60,7 +53,8 @@ func testSupervisor(binary string, port int, lines *[]string) *Supervisor {
 func TestSupervisorStartsStopsAndScrubsLoginOutput(t *testing.T) {
 	binary := fakeWrapper(t, `['jp']`)
 	lines := []string{}
-	supervisor := testSupervisor(binary, 0, &lines)
+	baseDir := t.TempDir()
+	supervisor := testSupervisor(binary, baseDir, 0, &lines)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	if err := supervisor.Start(ctx); err != nil {
@@ -77,14 +71,10 @@ func TestSupervisorStartsStopsAndScrubsLoginOutput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	base := filepath.Join(filepath.Dir(binary), "rootfs", "data")
-	if err := os.MkdirAll(base, 0o777); err != nil {
-		t.Fatal(err)
-	}
 	if err := supervisor.Submit2FA(challenge.ID, "123456"); err != nil {
 		t.Fatal(err)
 	}
-	content, err := os.ReadFile(filepath.Join(base, "2fa.txt"))
+	content, err := os.ReadFile(filepath.Join(baseDir, "2fa.txt"))
 	if err != nil || string(content) != "123456" {
 		t.Fatalf("2fa=%q err=%v", content, err)
 	}
@@ -103,7 +93,7 @@ func TestSupervisorStartsStopsAndScrubsLoginOutput(t *testing.T) {
 func TestSupervisorNoAccountObservation(t *testing.T) {
 	binary := fakeWrapper(t, `[]`)
 	lines := []string{}
-	supervisor := testSupervisor(binary, 0, &lines)
+	supervisor := testSupervisor(binary, t.TempDir(), 0, &lines)
 	supervisor.keepRunningWithoutAccount = true
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
@@ -125,7 +115,7 @@ func TestSupervisorAdoptsExistingWrapper(t *testing.T) {
 	var port int
 	_, _ = fmt.Sscanf(server.Listener.Addr().String(), "127.0.0.1:%d", &port)
 	lines := []string{}
-	supervisor := testSupervisor(filepath.Join(t.TempDir(), "missing"), port, &lines)
+	supervisor := testSupervisor(filepath.Join(t.TempDir(), "missing"), t.TempDir(), port, &lines)
 	supervisor.adoptExisting = true
 	if err := supervisor.Start(context.Background()); err != nil {
 		t.Fatal(err)
@@ -140,14 +130,13 @@ func TestSupervisorAdoptsExistingWrapper(t *testing.T) {
 
 func TestFatalDialogIsLatchedBeforeStatusProbe(t *testing.T) {
 	dir := t.TempDir()
-	_ = os.Mkdir(filepath.Join(dir, "rootfs"), 0o755)
-	binary := filepath.Join(dir, "wrapper-lite-rootless")
+	binary := filepath.Join(dir, "wrapper-shim")
 	script := "#!/bin/sh\necho 'Device limit reached'\nexit 1\n"
 	if err := os.WriteFile(binary, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	lines := []string{}
-	supervisor := testSupervisor(binary, 0, &lines)
+	supervisor := testSupervisor(binary, t.TempDir(), 0, &lines)
 	err := supervisor.Start(context.Background())
 	var fatal FatalWrapperState
 	if !errors.As(err, &fatal) {

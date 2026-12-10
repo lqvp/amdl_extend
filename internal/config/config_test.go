@@ -27,8 +27,11 @@ func TestLoadDefaults(t *testing.T) {
 	if got := len(settings.LibraryRoots); got != 2 || settings.LibraryRoots[0] != "/music" || settings.LibraryRoots[1] != "/archive" {
 		t.Fatalf("library roots = %#v", settings.LibraryRoots)
 	}
-	if !settings.CodecFallback || settings.M3U8Concurrency != 0 || settings.DedupArtistScope != "loose" {
+	if settings.DedupArtistScope != "loose" {
 		t.Fatalf("optional defaults mismatch: %#v", settings)
+	}
+	if settings.AdapterNode == "" || settings.AdapterTSEntry == "" || settings.AdapterTSRoot != "/music" || settings.AdapterTSWrapper == "" || settings.AdapterTSLanguage == "" {
+		t.Fatalf("adapter defaults mismatch: %#v", settings)
 	}
 }
 
@@ -47,8 +50,6 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		"wrapper lanes zero":    {"AMD_WRAPPER_LANES": "0"},
 		"wrapper lanes ceiling": {"AMD_WRAPPER_LANES": "11"},
 		"rip concurrency":       {"AMD_RIP_CONCURRENCY": "0"},
-		"m3u8 concurrency":      {"AMD_M3U8_CONCURRENCY": "17"},
-		"boolean spelling":      {"AMD_CODEC_FALLBACK": "perhaps"},
 		"port":                  {"AMD_PORT": "65536"},
 		"short secret":          {"AMD_SESSION_SECRET": "abcdefghijklmnop"},
 		"low entropy secret":    {"AMD_SESSION_SECRET": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
@@ -64,6 +65,14 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 				t.Fatal("invalid value accepted")
 			}
 		})
+	}
+}
+
+func TestLoadRejectsMultipleWrapperLanes(t *testing.T) {
+	env := validEnv()
+	env["AMD_WRAPPER_LANES"] = "2"
+	if _, err := LoadFrom(env); err == nil || !strings.Contains(err.Error(), "AMD_WRAPPER_LANES") {
+		t.Fatalf("lane error = %v", err)
 	}
 }
 
@@ -91,46 +100,23 @@ func TestSessionSecretLengthCountsCharactersNotBytes(t *testing.T) {
 	}
 }
 
-func TestPythonIntegerSpellings(t *testing.T) {
-	cases := []struct {
-		key   string
-		raw   string
-		value int
-	}{
-		{"AMD_PORT", "８０８０", 8080},
-		{"AMD_PORT", "𝟠𝟘𝟠𝟘", 8080},
-		{"AMD_PORT", "8_080", 8080},
-		{"AMD_PORT", " 8080\u2003", 8080},
-		{"AMD_WRAPPER_LANES", "２", 2},
-		{"AMD_RIP_CONCURRENCY", "1_2", 12},
-		{"AMD_M3U8_CONCURRENCY", "١٦", 16},
+func TestIntegerSpellings(t *testing.T) {
+	env := validEnv()
+	env["AMD_PORT"] = " 8080\u2003"
+	settings, err := LoadFrom(env)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, testCase := range cases {
-		t.Run(testCase.key+"/"+testCase.raw, func(t *testing.T) {
-			env := validEnv()
-			env[testCase.key] = testCase.raw
-			settings, err := LoadFrom(env)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got := map[string]int{
-				"AMD_PORT":             settings.Port,
-				"AMD_WRAPPER_LANES":    settings.WrapperLanes,
-				"AMD_RIP_CONCURRENCY":  settings.RipConcurrency,
-				"AMD_M3U8_CONCURRENCY": settings.M3U8Concurrency,
-			}[testCase.key]
-			if got != testCase.value {
-				t.Fatalf("parsed value = %d, want %d", got, testCase.value)
-			}
-		})
+	if settings.Port != 8080 {
+		t.Fatalf("port = %d", settings.Port)
 	}
 
-	for _, raw := range []string{"_1", "1_", "1__2", "²"} {
+	for _, raw := range []string{"_1", "1_", "1__2", "8_080", "²", "８０８０"} {
 		t.Run("invalid/"+raw, func(t *testing.T) {
 			env := validEnv()
 			env["AMD_PORT"] = raw
 			if _, err := LoadFrom(env); err == nil {
-				t.Fatal("invalid Python integer spelling accepted")
+				t.Fatal("invalid integer spelling accepted")
 			}
 		})
 	}
@@ -139,13 +125,9 @@ func TestPythonIntegerSpellings(t *testing.T) {
 func TestLoadBooleanSpellingsAndGeneratedSecret(t *testing.T) {
 	env := validEnv()
 	delete(env, "AMD_SESSION_SECRET")
-	env["AMD_CODEC_FALLBACK"] = "off"
 	settings, err := LoadFrom(env)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if settings.CodecFallback {
-		t.Fatal("off was not parsed as false")
 	}
 	if len(settings.SessionSecret) != MinSessionSecretChars {
 		t.Fatalf("generated secret length = %d", len(settings.SessionSecret))

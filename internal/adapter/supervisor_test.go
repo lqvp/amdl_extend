@@ -13,30 +13,26 @@ import (
 
 func writeFakeAdapter(t *testing.T) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "fake_adapter.py")
-	script := `import http.server, os, socketserver, sys
-class Handler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.headers.get('authorization') != 'Bearer test-token':
-            body = b'{"detail":"unauthorized"}'
-            self.send_response(401)
-        elif self.path == '/health':
-            body = b'{"ok":true,"active_rips":0}'
-            self.send_response(200)
-        else:
-            body = b'{}'
-            self.send_response(404)
-        self.send_header('content-type','application/json')
-        self.send_header('content-length',str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-    def log_message(self, *args):
-        pass
-class Server(socketserver.UnixStreamServer):
-    daemon_threads = True
-print('token in child output: ' + os.environ.get('AMD_ADAPTER_TOKEN', ''), flush=True)
-server = Server(os.environ['AMD_ADAPTER_SOCKET'], Handler)
-server.serve_forever()
+	path := filepath.Join(t.TempDir(), "fake_adapter.js")
+	script := `const net = require('node:net');
+function response(status, body) {
+  return 'HTTP/1.1 ' + status + '\r\ncontent-type: application/json\r\ncontent-length: ' + Buffer.byteLength(body) + '\r\nconnection: close\r\n\r\n' + body;
+}
+console.log('token in child output: ' + (process.env.AMD_ADAPTER_TOKEN || ''));
+const server = net.createServer((socket) => {
+  let input = '';
+  socket.on('data', (chunk) => {
+    input += chunk;
+    if (!input.includes('\r\n\r\n')) return;
+    const lines = input.split('\r\n');
+    const authorized = lines.some((line) => line.toLowerCase() === 'authorization: bearer test-token');
+    const target = (lines[0].split(' ')[1] || '');
+    if (!authorized) socket.end(response('401 Unauthorized', '{"detail":"unauthorized"}'));
+    else if (target === '/health') socket.end(response('200 OK', '{"ok":true,"active_rips":0}'));
+    else socket.end(response('404 Not Found', '{}'));
+  });
+});
+server.listen(process.env.AMD_ADAPTER_SOCKET);
 `
 	if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
 		t.Fatal(err)
@@ -50,7 +46,7 @@ func TestSupervisorStartsAuthenticatedUnixAdapterAndStops(t *testing.T) {
 	var mu sync.Mutex
 	lines := []string{}
 	supervisor, err := New(Options{
-		Command: []string{"python3", script}, SocketPath: socket, Token: "test-token",
+		Command: []string{"node", script}, SocketPath: socket, Token: "test-token",
 		StartupWait: 3 * time.Second, StopWait: time.Second,
 		LogSink: func(line string) { mu.Lock(); lines = append(lines, line); mu.Unlock() },
 	})

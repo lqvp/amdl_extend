@@ -1,0 +1,16 @@
+{
+  "name": "amd-amcore-ts-adapter",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "setup:amcore": "node scripts/setup-amcore.mjs",
+    "build": "tsc -p tsconfig.json && chmod 0755 dist/wrapper.js",
+    "test": "node --test dist/test/*.test.js",
+    "check": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

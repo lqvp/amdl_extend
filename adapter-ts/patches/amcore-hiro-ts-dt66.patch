@@ -1,0 +1,15 @@
+diff --git a/src/fairplay/identity.ts b/src/fairplay/identity.ts
+index 8d3ea09..44c586d 100644
+--- a/src/fairplay/identity.ts
++++ b/src/fairplay/identity.ts
+@@ -127,7 +127,9 @@ export function androidDeviceModel(androidID: string): AndroidDeviceModel {
+ /** Builds the deterministic per-device AMS Store User-Agent for `androidID`. */
+ export function androidUserAgent(androidID: string): string {
+   const m = androidDeviceModel(androidID);
+-  return `Music/6.0 Android/${m.osVersion} model/${m.model} build/${m.build} (dt:${m.dt})`;
++  // Apple's subscription playback dispatch rejects non-66 Android Music device
++  // tokens; amcore-hiro-go normalizes every entry in this table to dt:66.
++  return `Music/6.0 Android/${m.osVersion} model/${m.model} build/${m.build} (dt:66)`;
+ }
+ 
+ /** Builds the deterministic per-device AuthKit X-MMe-Client-Info string for `androidID`. */

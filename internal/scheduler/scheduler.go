@@ -1,5 +1,5 @@
-// Package scheduler owns queue claiming, parking, codec fallback, progress
-// coalescing and drain semantics around the vendor adapter client.
+// Package scheduler owns queue claiming, parking, progress coalescing and
+// drain semantics around the vendor adapter client.
 package scheduler
 
 import (
@@ -23,7 +23,6 @@ const (
 	ResumeStable         = 2 * time.Second
 	ProgressMinInterval  = 500 * time.Millisecond
 	ProgressMinFraction  = 0.01
-	LegacyFallbackCodec  = "aac-legacy"
 	DefaultDrainTimeout  = 300 * time.Second
 	NotificationTimeout  = 5 * time.Second
 	maxProgressSeenItems = 1024
@@ -31,12 +30,9 @@ const (
 	maxExpansionItems    = 16
 )
 
-var codecFailureMarkers = []string{"Audio codec '", "Lossless audio does not exist"}
-
 type Ripper interface {
 	StartRip(ctx context.Context, rip vendorclient.RipRequest) (string, error)
 	CancelRip(ctx context.Context, ripID string) error
-	StreamKind(ctx context.Context, adamID string) (string, error)
 	Events(ctx context.Context, ripID string) (<-chan vendorclient.RipEvent, <-chan error, error)
 }
 
@@ -59,7 +55,6 @@ type Options struct {
 	Readiness       ReadinessProbe
 	Duplicate       DuplicateCheck
 	Concurrency     int
-	CodecFallback   bool
 	DrainTimeout    time.Duration
 	NotificationURL string
 	Hooks           Hooks
@@ -72,7 +67,6 @@ type Scheduler struct {
 	readiness       ReadinessProbe
 	duplicate       DuplicateCheck
 	concurrency     int
-	codecFallback   bool
 	drainTimeout    time.Duration
 	notificationURL string
 	hooks           Hooks
@@ -125,7 +119,7 @@ func New(options Options) *Scheduler {
 	return &Scheduler{
 		store: options.Store, ripper: options.Ripper, expand: options.Expand,
 		readiness: options.Readiness, duplicate: options.Duplicate,
-		concurrency: options.Concurrency, codecFallback: options.CodecFallback,
+		concurrency:  options.Concurrency,
 		drainTimeout: options.DrainTimeout, notificationURL: options.NotificationURL,
 		hooks: options.Hooks, inFlight: map[string]int64{}, declined: map[int64]string{}, progressSeen: map[int64]progressSeen{},
 		leaves: map[int64]jobs.Leaf{}, expansions: map[expansionKey]*expansionCall{}, durationsWritten: map[expansionKey]bool{},
@@ -480,7 +474,7 @@ func (scheduler *Scheduler) execute(ctx context.Context, job jobs.Job) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !job.Force && !leaf.IsMusicVideo {
+	if !job.Force {
 		skipReason, duplicate, err := scheduler.duplicate(ctx, *leaf)
 		if err != nil {
 			return scheduler.mark(job.ID, "failed", map[string]any{"error": err.Error()})
@@ -598,9 +592,6 @@ func (scheduler *Scheduler) handleFailure(ctx context.Context, job jobs.Job, cau
 	if readiness.Kind != "serving" {
 		return scheduler.park(job, cause, readiness)
 	}
-	if scheduler.retryWithLegacyCodec(ctx, job, cause) {
-		return nil
-	}
 	return scheduler.mark(job.ID, "failed", map[string]any{"error": fmt.Sprintf("%v", cause)})
 }
 
@@ -634,37 +625,6 @@ func parkReason(readiness wrappers.Readiness) (string, string) {
 	default:
 		return "unavailable", ""
 	}
-}
-
-func (scheduler *Scheduler) retryWithLegacyCodec(ctx context.Context, job jobs.Job, cause error) bool {
-	if !scheduler.codecFallback || job.Codec == LegacyFallbackCodec {
-		return false
-	}
-	marker := false
-	for _, text := range codecFailureMarkers {
-		if strings.Contains(cause.Error(), text) {
-			marker = true
-			break
-		}
-	}
-	if !marker {
-		return false
-	}
-	kind, err := scheduler.ripper.StreamKind(ctx, adamID(&job))
-	if err != nil || kind != "legacy" {
-		return false
-	}
-	if err := scheduler.store.SwitchCodec(job.ID, LegacyFallbackCodec); err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "constraint") || strings.Contains(strings.ToLower(err.Error()), "unique") {
-			reason := fmt.Sprintf("already queued as %s: this track exists only in the legacy rendition, and another active row for it already asks for that codec", LegacyFallbackCodec)
-			_ = scheduler.mark(job.ID, "skipped", map[string]any{"skip_reason": reason})
-			return true
-		}
-		return false
-	}
-	scheduler.publishLog(fmt.Sprintf("job #%d: %s is not available for this track; retrying once as %s (AAC)", job.ID, job.Codec, LegacyFallbackCodec))
-	scheduler.publishJob(job.ID)
-	return true
 }
 
 func (scheduler *Scheduler) leafFor(ctx context.Context, job jobs.Job) (*jobs.Leaf, error) {

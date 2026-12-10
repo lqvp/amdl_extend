@@ -114,7 +114,7 @@ func observePool(ctx context.Context, pool *wrappers.Pool) wrappers.Readiness {
 	return best
 }
 
-func wrapperStatePayload(running, adopted bool, pid int, readiness wrappers.Readiness, startupError, failureDetail, reason, deviceID string, port int) map[string]any {
+func wrapperStatePayload(running, adopted bool, pid int, readiness wrappers.Readiness, startupError, failureDetail, reason string, port int) map[string]any {
 	if readiness.Regions == nil {
 		readiness.Regions = []string{}
 	}
@@ -150,7 +150,7 @@ func wrapperStatePayload(running, adopted bool, pid int, readiness wrappers.Read
 	return map[string]any{
 		"running": running, "adopted": adopted, "pid": pid, "port": port,
 		"regions": readiness.Regions, "ready": problem == nil, "problem": problem,
-		"reason": reasonValue, "device_id": deviceID, "detail": detail,
+		"reason": reasonValue, "detail": detail,
 	}
 }
 
@@ -158,7 +158,7 @@ func wrapperPayload(lane *wrappers.Supervisor, readiness wrappers.Readiness, sta
 	if port == 0 {
 		port = lane.BoundPort()
 	}
-	return wrapperStatePayload(lane.Running(), lane.Adopted(), lane.PID(), readiness, startupError, lane.FailureDetail(), lane.FatalKind(), lane.DeviceID(), port)
+	return wrapperStatePayload(lane.Running(), lane.Adopted(), lane.PID(), readiness, startupError, lane.FailureDetail(), lane.FatalKind(), port)
 }
 
 func (server *Server) poolPayload(ctx context.Context, pool *wrappers.Pool) map[string]any {
@@ -168,15 +168,13 @@ func (server *Server) poolPayload(ctx context.Context, pool *wrappers.Pool) map[
 		pid = 0
 	}
 	reason := ""
-	deviceID := lane.DeviceID()
 	for _, candidate := range pool.Lanes() {
 		if kind := candidate.FatalKind(); kind != "" {
 			reason = kind
-			deviceID = candidate.DeviceID()
 			break
 		}
 	}
-	return wrapperStatePayload(pool.Running(), lane.Adopted(), pid, observePool(ctx, pool), server.deps.WrapperState.StartupError(), pool.FailureDetail(), reason, deviceID, pool.BoundPort())
+	return wrapperStatePayload(pool.Running(), lane.Adopted(), pid, observePool(ctx, pool), server.deps.WrapperState.StartupError(), pool.FailureDetail(), reason, pool.BoundPort())
 }
 
 func laneEntry(pool *wrappers.Pool, index int, lane *wrappers.Supervisor, readiness wrappers.Readiness) map[string]any {

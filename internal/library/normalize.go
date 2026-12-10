@@ -12,7 +12,6 @@ import (
 
 var audioExts = map[string]struct{}{
 	".m4a":  {},
-	".mp4":  {},
 	".m4b":  {},
 	".flac": {},
 	".aac":  {},
@@ -28,12 +27,12 @@ var audioExts = map[string]struct{}{
 // Python's \d and \s are Unicode-aware; Go's \d and \s are ASCII-only, so both
 // classes are spelled out. In particular U+001C..U+001F are whitespace to
 // Python even though unicode.IsSpace does not treat them as spaces.
-const pythonWhitespaceClass = `[\t\n\v\f\r \x1c-\x1f\x{0085}\x{00a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]`
+const legacyWhitespaceClass = `[\t\n\v\f\r \x1c-\x1f\x{0085}\x{00a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]`
 
 var trackPrefixRE = regexp.MustCompile(
 	`^(\p{Nd}{1,3}(` +
-		pythonWhitespaceClass + `*[.\-_]` + pythonWhitespaceClass + `*|` +
-		pythonWhitespaceClass + `+)){1,2}`,
+		legacyWhitespaceClass + `*[.\-_]` + legacyWhitespaceClass + `*|` +
+		legacyWhitespaceClass + `+)){1,2}`,
 )
 
 func audioBase(filename string) (string, bool) {
@@ -88,7 +87,7 @@ func squeezeWhitespace(value string) string {
 	pendingSpace := false
 	wrote := false
 	for _, char := range value {
-		if isPythonWhitespace(char) {
+		if isLegacyWhitespace(char) {
 			if wrote {
 				pendingSpace = true
 			}
@@ -132,7 +131,7 @@ func escapeInvalidUTF8(value string) string {
 	return escaped.String()
 }
 
-func isPythonWhitespace(char rune) bool {
+func isLegacyWhitespace(char rune) bool {
 	if char >= 0x09 && char <= 0x0d {
 		return true
 	}
