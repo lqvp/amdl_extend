@@ -35,6 +35,7 @@ on:
       - hub/hub/**
       - hub/vendor_adapter/**
       - hub/deploy/build_gate.py
+      - adapter-ts/**
       - go.mod
       - go.sum
       - cmd/**
@@ -64,6 +65,7 @@ on:
       - hub/hub/**
       - hub/vendor_adapter/**
       - hub/deploy/build_gate.py
+      - adapter-ts/**
       - go.mod
       - go.sum
       - cmd/**

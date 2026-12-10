@@ -13,45 +13,56 @@ import (
 )
 
 const (
-	DefaultBind           = "0.0.0.0"
-	DefaultPort           = 8080
-	DefaultWrapperHost    = "127.0.0.1"
-	DefaultWrapperPort    = 12340
-	DefaultWrapperBinary  = "/usr/local/bin/wrapper-lite-qemu"
-	DefaultWrapperBaseDir = "/data/wrapper"
-	DefaultWrapperLanes   = 1
-	MaxWrapperLanes       = 10
-	DefaultDBPath         = "/data/hub.db"
-	DefaultRipConcurrency = 4
-	DefaultAdapterSocket  = "/data/adapter.sock"
-	DefaultAdapterPython  = "/opt/venv/bin/python"
-	DefaultVendorConfig   = "AppleMusicDecrypt/config.toml"
-	MinSessionSecretChars = 32
-	MinSecretDistinctChar = 8
-	MinPort               = 1
-	MaxPort               = 65535
+	DefaultBind              = "0.0.0.0"
+	DefaultPort              = 8080
+	DefaultWrapperHost       = "127.0.0.1"
+	DefaultWrapperPort       = 12340
+	DefaultWrapperBinary     = "/usr/local/bin/wrapper-lite-qemu"
+	DefaultWrapperBaseDir    = "/data/wrapper"
+	DefaultWrapperLanes      = 1
+	MaxWrapperLanes          = 10
+	DefaultDBPath            = "/data/hub.db"
+	DefaultRipConcurrency    = 4
+	DefaultAdapterSocket     = "/data/adapter.sock"
+	DefaultAdapterPython     = "/opt/venv/bin/python"
+	DefaultAdapterMode       = "python"
+	DefaultAdapterNode       = "/usr/local/bin/node"
+	DefaultAdapterTSEntry    = "/app/adapter-ts/dist/server.js"
+	DefaultAdapterTSWrapper  = "/app/adapter-ts/dist/wrapper.js"
+	DefaultAdapterTSLanguage = "ja"
+	DefaultVendorConfig      = "AppleMusicDecrypt/config.toml"
+	MinSessionSecretChars    = 32
+	MinSecretDistinctChar    = 8
+	MinPort                  = 1
+	MaxPort                  = 65535
 )
 
 type Settings struct {
-	Password         string
-	Bind             string
-	Port             int
-	LibraryRoots     []string
-	WrapperBinary    string
-	WrapperBaseDir   string
-	WrapperHost      string
-	WrapperPort      int
-	WrapperLanes     int
-	RipConcurrency   int
-	DedupArtistScope string
-	DBPath           string
-	SessionSecret    []byte
-	NotifyWebhookURL string
-	M3U8Concurrency  int
-	CodecFallback    bool
-	AdapterSocket    string
-	AdapterPython    string
-	VendorConfig     string
+	Password          string
+	Bind              string
+	Port              int
+	LibraryRoots      []string
+	WrapperBinary     string
+	WrapperBaseDir    string
+	WrapperHost       string
+	WrapperPort       int
+	WrapperLanes      int
+	RipConcurrency    int
+	DedupArtistScope  string
+	DBPath            string
+	SessionSecret     []byte
+	NotifyWebhookURL  string
+	M3U8Concurrency   int
+	CodecFallback     bool
+	AdapterSocket     string
+	AdapterPython     string
+	AdapterMode       string
+	AdapterNode       string
+	AdapterTSEntry    string
+	AdapterTSRoot     string
+	AdapterTSWrapper  string
+	AdapterTSLanguage string
+	VendorConfig      string
 }
 
 func Load() (*Settings, error) {
@@ -117,6 +128,13 @@ func LoadFrom(env map[string]string) (*Settings, error) {
 	if err != nil {
 		return nil, err
 	}
+	adapterMode := text(env, "AMD_ADAPTER_MODE", DefaultAdapterMode)
+	if adapterMode != "python" && adapterMode != "amcore-ts" {
+		return nil, fmt.Errorf("AMD_ADAPTER_MODE must be python or amcore-ts, got %q", adapterMode)
+	}
+	if adapterMode == "amcore-ts" && lanes != 1 {
+		return nil, fmt.Errorf("AMD_WRAPPER_LANES must be 1 when AMD_ADAPTER_MODE=amcore-ts, got %d: the TypeScript shim does not implement separate device lanes", lanes)
+	}
 
 	wrapperHost := text(env, "AMD_WRAPPER_HOST", DefaultWrapperHost)
 	if !loopbackHost(wrapperHost) {
@@ -124,25 +142,31 @@ func LoadFrom(env map[string]string) (*Settings, error) {
 	}
 
 	return &Settings{
-		Password:         password,
-		Bind:             text(env, "AMD_BIND", DefaultBind),
-		Port:             port,
-		LibraryRoots:     libraryRoots,
-		RipConcurrency:   ripConcurrency,
-		WrapperBinary:    text(env, "AMD_WRAPPER_BINARY", DefaultWrapperBinary),
-		WrapperBaseDir:   text(env, "AMD_WRAPPER_BASE_DIR", DefaultWrapperBaseDir),
-		WrapperHost:      wrapperHost,
-		WrapperPort:      wrapperPort,
-		WrapperLanes:     lanes,
-		DedupArtistScope: scope,
-		DBPath:           text(env, "AMD_DB_PATH", DefaultDBPath),
-		SessionSecret:    secret,
-		NotifyWebhookURL: text(env, "AMD_NOTIFY_WEBHOOK_URL", ""),
-		CodecFallback:    codecFallback,
-		AdapterSocket:    text(env, "AMD_ADAPTER_SOCKET", DefaultAdapterSocket),
-		AdapterPython:    text(env, "AMD_ADAPTER_PYTHON", DefaultAdapterPython),
-		VendorConfig:     vendorConfig,
-		M3U8Concurrency:  m3u8,
+		Password:          password,
+		Bind:              text(env, "AMD_BIND", DefaultBind),
+		Port:              port,
+		LibraryRoots:      libraryRoots,
+		RipConcurrency:    ripConcurrency,
+		WrapperBinary:     text(env, "AMD_WRAPPER_BINARY", DefaultWrapperBinary),
+		WrapperBaseDir:    text(env, "AMD_WRAPPER_BASE_DIR", DefaultWrapperBaseDir),
+		WrapperHost:       wrapperHost,
+		WrapperPort:       wrapperPort,
+		WrapperLanes:      lanes,
+		DedupArtistScope:  scope,
+		DBPath:            text(env, "AMD_DB_PATH", DefaultDBPath),
+		SessionSecret:     secret,
+		NotifyWebhookURL:  text(env, "AMD_NOTIFY_WEBHOOK_URL", ""),
+		CodecFallback:     codecFallback,
+		AdapterSocket:     text(env, "AMD_ADAPTER_SOCKET", DefaultAdapterSocket),
+		AdapterPython:     text(env, "AMD_ADAPTER_PYTHON", DefaultAdapterPython),
+		AdapterMode:       adapterMode,
+		AdapterNode:       text(env, "AMD_ADAPTER_NODE", DefaultAdapterNode),
+		AdapterTSEntry:    text(env, "AMD_ADAPTER_TS_ENTRY", DefaultAdapterTSEntry),
+		AdapterTSRoot:     text(env, "AMD_TS_DOWNLOAD_ROOT", libraryRoots[0]),
+		AdapterTSWrapper:  text(env, "AMD_TS_WRAPPER_BINARY", DefaultAdapterTSWrapper),
+		AdapterTSLanguage: text(env, "AMD_TS_LANGUAGE", DefaultAdapterTSLanguage),
+		VendorConfig:      vendorConfig,
+		M3U8Concurrency:   m3u8,
 	}, nil
 }
 

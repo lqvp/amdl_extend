@@ -5,9 +5,9 @@
 # /app/hub/hub/ the client has to land at /app/AppleMusicDecrypt for the derivation to hold.
 # Moving either tree breaks the seam in a way that only shows up as a missing config.
 #
-# The two upstream trees are therefore **excluded, not shipped**: the Dockerfile clones both
-# at build time, pinned by commit hash, so a local checkout of either has no place in the
-# context -- and `AppleMusicDecrypt/downloads/` alone is tens of GB, with every host venv and
+# The upstream trees are therefore **excluded, not shipped**: the Dockerfile clones them
+# at build time, pinned by commit hash, so a local checkout of any of them has no place in
+# the context -- and `AppleMusicDecrypt/downloads/` alone is tens of GB, with every host venv and
 # the host's real config.toml alongside it.
 #
 # One lesson from when these trees were submodules is still load-bearing, and it is not
@@ -18,7 +18,7 @@
 # excluding anything here.
 
 # --- Upstream trees: cloned at build time, not shipped --------------------
-# The Dockerfile clones both upstream repos at build time (pinned by commit hash),
+# The Dockerfile clones the upstream repos at build time (pinned by commit hash),
 # so the local copies must never enter the build context. This replaces the old
 # submodule arrangement where the trees were COPYed directly.
 AppleMusicDecrypt/
@@ -31,6 +31,13 @@ hub/.venv/
 # the host. 1.7 MB, and shipping them would imply they are runnable in there.
 hub/tests/
 hub/spike/
+
+# --- adapter-ts: built inside Docker ------------------------------------
+# The Dockerfile clones and compiles amcore-hiro-ts itself. Host-side dependency
+# and output trees are large, reproducible, and must not become build inputs.
+adapter-ts/node_modules/
+adapter-ts/vendor/
+adapter-ts/dist/
 
 # --- VCS / docs / cache -------------------------------------------------
 .git/

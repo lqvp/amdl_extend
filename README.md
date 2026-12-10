@@ -130,6 +130,48 @@ nothing, so `test_every_setting_load_settings_reads_is_somewhere_in_the_deployme
 one to be wired into compose's `environment:` block or an `ENV` in the `Dockerfile`. Being
 mentioned in `.env.example` does not count.
 
+### Experimental `amcore-hiro-ts` adapter
+
+The image also carries an opt-in TypeScript adapter built from
+[amcore-hiro-ts](https://github.com/SyngUp/amcore-hiro-ts), pinned by commit in the same way
+as the two supported upstreams. It replaces the Python vendor adapter process and performs
+catalogue lookup, FairPlay key handling, download, muxing, tagging, cover embedding and lyric
+sidecars through that library. `python` remains the default and the supported path.
+
+To try the spike, set these lines in `.env` and rebuild:
+
+```bash
+AMD_ADAPTER_MODE=amcore-ts
+# Optional; both already default to the image layout.
+AMD_TS_DOWNLOAD_ROOT=/library
+AMD_TS_WRAPPER_BINARY=/app/adapter-ts/dist/wrapper.js
+```
+
+Only `AMD_ADAPTER_MODE` is required. The wrapper shim is selected automatically in this
+mode; `AMD_TS_DOWNLOAD_ROOT`, `AMD_TS_WRAPPER_BINARY`, `AMD_ADAPTER_NODE` and
+`AMD_ADAPTER_TS_ENTRY` have image-correct defaults and should not be changed outside
+development.
+
+This is a spike, not feature parity:
+
+- `aac-legacy` is not supported. Tracks that exist only as legacy Widevine `.m4p` fail instead
+  of using the current fallback path.
+- Music-video support is limited to FairPlay dual-track HLS. PlayReady-only videos are not
+  supported by amcore-hiro-ts.
+- Wrapper lanes do not create separate device identities in this mode. `AMD_WRAPPER_LANES`
+  must stay `1`; the hub refuses larger values rather than starting identical lanes.
+- Output naming approximates the default `{album_artist}/{album}` and
+  `{disc}-{track:02} {title}` formats; arbitrary AppleMusicDecrypt `config.toml` templates do
+  not apply.
+- Downloads are assembled in memory before the adapter writes them. Music videos can therefore
+  use much more memory than the Python path.
+- Account state is stored under `/data/wrapper` in the hub-data volume rather than the old
+  wrapper token database. The two login states are independent.
+
+License note: amcore-hiro-ts is AGPL-3.0. The image copies its compiled `dist` and license,
+but this repository currently declares no license, so redistributing that image needs an
+explicit licensing decision before the spike is treated as the supported path.
+
 Running the hub outside compose needs both required variables in the environment —
 `AMD_PASSWORD` and `AMD_LIBRARY_ROOTS`; the app does not read `.env`, which compose alone
 consumes. That second name is the container-side root, published as an `ENV` in the image and

@@ -76,3 +76,31 @@ func TestCheckDuplicateUsesTheRenderedOutputFilename(t *testing.T) {
 		t.Fatal("duplicate without evidence paths")
 	}
 }
+
+func TestAmcoreTSModeSelectsTheNodeAdapterAndWrapperShim(t *testing.T) {
+	settings := &config.Settings{
+		AdapterMode: "amcore-ts", AdapterPython: "/python", AdapterNode: "/node",
+		AdapterTSEntry: "/adapter/server.js", WrapperBinary: "/old-wrapper", AdapterTSWrapper: "/adapter/wrapper.js",
+	}
+	command := adapterCommandFor(settings)
+	if len(command) != 2 || command[0] != "/node" || command[1] != "/adapter/server.js" {
+		t.Fatalf("adapter command = %#v", command)
+	}
+	if got := wrapperBinaryFor(settings); got != "/adapter/wrapper.js" {
+		t.Fatalf("wrapper binary = %q", got)
+	}
+}
+
+func TestPythonModeKeepsTheSupportedAdapterAndWrapper(t *testing.T) {
+	settings := &config.Settings{
+		AdapterMode: "python", AdapterPython: "/python", AdapterNode: "/node",
+		AdapterTSEntry: "/adapter/server.js", WrapperBinary: "/old-wrapper", AdapterTSWrapper: "/adapter/wrapper.js",
+	}
+	command := adapterCommandFor(settings)
+	if len(command) != 3 || command[0] != "/python" || command[2] != "vendor_adapter.app" {
+		t.Fatalf("adapter command = %#v", command)
+	}
+	if got := wrapperBinaryFor(settings); got != "/old-wrapper" {
+		t.Fatalf("wrapper binary = %q", got)
+	}
+}

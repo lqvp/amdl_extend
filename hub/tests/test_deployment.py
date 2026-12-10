@@ -1431,7 +1431,7 @@ def test_the_image_builds_the_wrapper_instead_of_copying_prebuilt_artifacts():
 def test_the_upstream_pins_are_full_hashes_and_not_abbreviations():
     """A pin that is a prefix is a pin until upstream adds an object that shares it.
 
-    Both pins were 7 characters. An abbreviated SHA resolves only while it is unambiguous,
+    The original pins were 7 characters. An abbreviated SHA resolves only while it is unambiguous,
     so a pin written that way can silently stop being one when upstream creates an object
     that collides on the prefix -- and `git checkout` then refuses, at build time, on a
     machine that has nothing wrong with it. A full 40-character hash has a second property the
@@ -1445,7 +1445,7 @@ def test_the_upstream_pins_are_full_hashes_and_not_abbreviations():
     that the pin does not have to be a branch tip to be reachable.
     """
     args_text = " ".join(a for verb, a in _dockerfile_instructions() if verb == "ARG")
-    for arg in ("VENDOR_COMMIT", "WRAPPER_COMMIT"):
+    for arg in ("VENDOR_COMMIT", "WRAPPER_COMMIT", "AMCORE_TS_COMMIT"):
         pinned = re.search(rf"\b{arg}=([0-9a-f]*)", args_text)
         assert pinned is not None, f"no {arg} ARG, so the clone is not pinned at all"
         assert re.fullmatch(r"[0-9a-f]{40}", pinned.group(1)), (

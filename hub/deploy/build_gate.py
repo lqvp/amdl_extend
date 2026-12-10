@@ -126,6 +126,22 @@ def main() -> int:
             "must stay on container loopback."
         )
 
+    # -- the experimental TypeScript adapter payload -------------------------
+    # Python remains the default adapter, but the image ships the opt-in amcore-ts
+    # payload as a complete unit. Checking it here keeps a partial COPY or a missing
+    # upstream build artifact from becoming a runtime-only failure.
+    node_binary = Path(env("AMD_ADAPTER_NODE", "/usr/local/bin/node"))
+    if not node_binary.is_file() or not os.access(node_binary, os.X_OK):
+        fail(f"{node_binary} is missing or not executable")
+    for required in (
+        Path(env("AMD_ADAPTER_TS_ENTRY", "/app/adapter-ts/dist/server.js")),
+        Path("/app/adapter-ts/dist/wrapper.js"),
+        Path("/app/adapter-ts/vendor/amcore-hiro-ts/dist/index.js"),
+        Path("/app/adapter-ts/vendor/amcore-hiro-ts/LICENSE"),
+    ):
+        if not required.is_file():
+            fail(f"{required} is missing from the amcore-ts adapter payload")
+
     print(
         f"BUILD GATE OK  vendor_root={VENDOR_ROOT} config={config} "
         f"binary={wrapper_binary} library_roots={library_roots}"

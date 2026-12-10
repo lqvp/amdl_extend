@@ -12,7 +12,7 @@
 ARG AMD_DOWNLOAD_ROOT=/library
 
 # --- Upstream repositories -----------------------------------------------
-# Both upstream repos are cloned at build time, pinned by commit hash. This replaces
+# The upstream repos are cloned at build time, pinned by commit hash. This replaces
 # the old submodule arrangement: no .gitmodules, no gitlinks, no submodule status.
 # The commit hashes are the pin -- update them deliberately, the same way a submodule
 # pin was moved.
@@ -29,6 +29,8 @@ ARG VENDOR_URL=https://github.com/WorldObservationLog/AppleMusicDecrypt
 ARG VENDOR_COMMIT=e1fc954b1dcbe300e2f731e8dc42899d050f22e2
 ARG WRAPPER_URL=https://github.com/itouakirai/wrapper
 ARG WRAPPER_COMMIT=c61dea9a09627300818a026879565a213be54b73
+ARG AMCORE_TS_URL=https://github.com/SyngUp/amcore-hiro-ts
+ARG AMCORE_TS_COMMIT=01a3c51171287e4a0486f424f3712f202205bcc0
 #
 # amd-hub runtime image.
 #
@@ -202,7 +204,7 @@ RUN set -eux; \
 # ---------------------------------------------------------------------------
 # Stage 2: the vendored client
 # ---------------------------------------------------------------------------
-# The second of the two upstream pins, cloned in a stage of its own rather than in the
+# The second supported upstream pin, cloned in a stage of its own rather than in the
 # runtime one -- which is what `wrapper` already gets, and for the same two reasons.
 #
 # **The clone used to live in the runtime stage, and died there with
@@ -251,7 +253,36 @@ COPY internal ./internal
 RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/amd-hub ./cmd/amd-hub
 
 # ---------------------------------------------------------------------------
-# Stage 4: the runtime image
+# Stage 4: build the experimental amcore-hiro-ts adapter
+# ---------------------------------------------------------------------------
+# The upstream npm package is marked private, has no tags, and does not commit dist/, so
+# it cannot be a normal npm git dependency. adapter-ts/scripts/setup-amcore.mjs is
+# the acquisition point: clone the pinned commit, install with its frozen
+# lockfile, compile dist/, then compile and test the adapter against it.
+FROM node:22-bookworm-slim AS amcore-ts-build
+
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends git ca-certificates; \
+    rm -rf /var/lib/apt/lists/*
+
+ARG AMCORE_TS_URL
+ARG AMCORE_TS_COMMIT
+ENV AMCORE_TS_URL=${AMCORE_TS_URL} \
+    AMCORE_TS_COMMIT=${AMCORE_TS_COMMIT}
+
+WORKDIR /src/adapter
+COPY adapter-ts/package.json adapter-ts/package-lock.json adapter-ts/tsconfig.json ./
+COPY adapter-ts/scripts ./scripts
+COPY adapter-ts/src ./src
+RUN set -eux; \
+    npm ci --ignore-scripts; \
+    npm run setup:amcore; \
+    npm run build; \
+    npm test
+
+# ---------------------------------------------------------------------------
+# Stage 5: the runtime image
 # ---------------------------------------------------------------------------
 FROM python:3.13-slim
 
@@ -410,7 +441,19 @@ COPY hub/hub /app/hub/hub
 COPY hub/vendor_adapter /app/hub/vendor_adapter
 COPY hub/deploy/build_gate.py /app/build_gate.py
 COPY --from=go-build /out/amd-hub /app/amd-hub
-RUN test -x /app/amd-hub
+# The experimental TypeScript adapter is present in the image but not enabled by
+# default: AMD_ADAPTER_MODE=python keeps the supported vendor seam unless an
+# operator explicitly opts into amcore-ts.
+COPY --from=amcore-ts-build /usr/local/bin/node /usr/local/bin/node
+COPY --from=amcore-ts-build /src/adapter/dist /app/adapter-ts/dist
+COPY --from=amcore-ts-build /src/adapter/vendor/amcore-hiro-ts/dist /app/adapter-ts/vendor/amcore-hiro-ts/dist
+COPY --from=amcore-ts-build /src/adapter/vendor/amcore-hiro-ts/LICENSE /app/adapter-ts/vendor/amcore-hiro-ts/LICENSE
+RUN set -eu; \
+    test -x /app/amd-hub; \
+    chmod 0755 /app/adapter-ts/dist/wrapper.js; \
+    /usr/local/bin/node --version; \
+    test -f /app/adapter-ts/vendor/amcore-hiro-ts/dist/index.js; \
+    test -f /app/adapter-ts/vendor/amcore-hiro-ts/LICENSE
 
 # PYTHONPATH is /app/hub -- the directory that CONTAINS the package.
 #
@@ -479,6 +522,9 @@ ENV AMD_LIBRARY_ROOTS=${AMD_DOWNLOAD_ROOT}
 ENV AMD_VENDOR_CONFIG=/app/AppleMusicDecrypt/config.toml
 ENV AMD_ADAPTER_PYTHON=/opt/venv/bin/python
 ENV AMD_ADAPTER_SOCKET=/data/adapter.sock
+ENV AMD_ADAPTER_MODE=python
+ENV AMD_ADAPTER_NODE=/usr/local/bin/node
+ENV AMD_ADAPTER_TS_ENTRY=/app/adapter-ts/dist/server.js
 
 EXPOSE 8080
 

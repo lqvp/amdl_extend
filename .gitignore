@@ -32,6 +32,8 @@ dist/
 build/
 *.so
 *.log
+node_modules/
+adapter-ts/vendor/
 
 # --- Editors / OS --------------------------------------------------------
 .vscode/

@@ -30,6 +30,9 @@ func TestLoadDefaults(t *testing.T) {
 	if !settings.CodecFallback || settings.M3U8Concurrency != 0 || settings.DedupArtistScope != "loose" {
 		t.Fatalf("optional defaults mismatch: %#v", settings)
 	}
+	if settings.AdapterMode != "python" || settings.AdapterNode == "" || settings.AdapterTSEntry == "" || settings.AdapterTSRoot != "/music" || settings.AdapterTSWrapper == "" || settings.AdapterTSLanguage == "" {
+		t.Fatalf("adapter defaults mismatch: %#v", settings)
+	}
 }
 
 func TestLoadValidationOrderAndRequiredValues(t *testing.T) {
@@ -53,6 +56,7 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		"short secret":          {"AMD_SESSION_SECRET": "abcdefghijklmnop"},
 		"low entropy secret":    {"AMD_SESSION_SECRET": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
 		"public wrapper host":   {"AMD_WRAPPER_HOST": "0.0.0.0"},
+		"adapter mode":          {"AMD_ADAPTER_MODE": "bogus"},
 	}
 	for name, extra := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -64,6 +68,15 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 				t.Fatal("invalid value accepted")
 			}
 		})
+	}
+}
+
+func TestAmcoreTSRejectsMultipleWrapperLanes(t *testing.T) {
+	env := validEnv()
+	env["AMD_ADAPTER_MODE"] = "amcore-ts"
+	env["AMD_WRAPPER_LANES"] = "2"
+	if _, err := LoadFrom(env); err == nil || !strings.Contains(err.Error(), "AMD_WRAPPER_LANES") {
+		t.Fatalf("lane error = %v", err)
 	}
 }
 

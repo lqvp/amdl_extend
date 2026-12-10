@@ -39,8 +39,13 @@ func run() int {
 		logger.Error("configuration error", "error", err)
 		return 1
 	}
-	if err := config.ValidateDownloadRoot(settings.VendorConfig, settings.LibraryRoots); err != nil {
-		logger.Error("vendor download path error", "error", err)
+	if settings.AdapterMode == "python" {
+		if err := config.ValidateDownloadRoot(settings.VendorConfig, settings.LibraryRoots); err != nil {
+			logger.Error("vendor download path error", "error", err)
+			return 1
+		}
+	} else if err := config.ValidateStaticDownloadRoot(settings.AdapterTSRoot, settings.LibraryRoots); err != nil {
+		logger.Error("amcore-ts download path error", "error", err)
 		return 1
 	}
 
@@ -64,9 +69,10 @@ func run() int {
 		_ = broker.Publish("jobs", map[string]any{"kind": "log", "line": line, "seq": seq})
 	}
 
+	wrapperBinary := wrapperBinaryFor(settings)
 	laneSpecs, err := wrappers.LaneSpecs(wrappers.LaneSettings{
 		WrapperLanes: settings.WrapperLanes, RipConcurrency: settings.RipConcurrency,
-		WrapperBaseDir: settings.WrapperBaseDir, WrapperPort: settings.WrapperPort, WrapperBinary: settings.WrapperBinary,
+		WrapperBaseDir: settings.WrapperBaseDir, WrapperPort: settings.WrapperPort, WrapperBinary: wrapperBinary,
 	}, "")
 	if err != nil {
 		logger.Error("wrapper lane configuration error", "error", err)
@@ -76,7 +82,7 @@ func run() int {
 	if len(laneSpecs) > 1 {
 		routerPort = settings.WrapperPort
 	}
-	wrapperPool := wrappers.NewPool(laneSpecs, settings.WrapperBinary, settings.WrapperHost, publishLog, routerPort, nil)
+	wrapperPool := wrappers.NewPool(laneSpecs, wrapperBinary, settings.WrapperHost, publishLog, routerPort, nil)
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -122,12 +128,14 @@ func run() int {
 		}()
 	}
 
+	adapterCommand := adapterCommandFor(settings)
 	vendorAdapter, err := adapter.New(adapter.Options{
-		Command:     []string{settings.AdapterPython, "-m", "vendor_adapter.app"},
+		Command:     adapterCommand,
 		SocketPath:  settings.AdapterSocket,
 		StartupWait: 20 * time.Second,
 		StopWait:    10 * time.Second,
 		LogSink:     func(line string) { logger.Info("vendor adapter", "line", line); publishLog(line) },
+		ExtraEnv:    []string{"AMD_TS_LANGUAGE=" + settings.AdapterTSLanguage},
 	})
 	if err != nil {
 		logger.Error("vendor adapter configuration error", "error", err)
@@ -296,6 +304,20 @@ func run() int {
 		}
 	}
 	return 0
+}
+
+func wrapperBinaryFor(settings *config.Settings) string {
+	if settings.AdapterMode == "amcore-ts" {
+		return settings.AdapterTSWrapper
+	}
+	return settings.WrapperBinary
+}
+
+func adapterCommandFor(settings *config.Settings) []string {
+	if settings.AdapterMode == "amcore-ts" {
+		return []string{settings.AdapterNode, settings.AdapterTSEntry}
+	}
+	return []string{settings.AdapterPython, "-m", "vendor_adapter.app"}
 }
 
 func checkDuplicate(ctx context.Context, scanCache *library.ScanCache, client *vendorclient.Client, leaf jobs.Leaf, artistScope string) (string, bool, error) {

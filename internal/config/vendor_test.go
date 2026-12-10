@@ -63,3 +63,15 @@ func TestValidateDownloadRootDoesNotResolveSymlinks(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+func TestValidateStaticDownloadRoot(t *testing.T) {
+	if err := ValidateStaticDownloadRoot("/library/music", []string{"/library"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateStaticDownloadRoot("relative", []string{"/library"}); err == nil {
+		t.Fatal("relative adapter root accepted")
+	}
+	if err := ValidateStaticDownloadRoot("/elsewhere", []string{"/library"}); err == nil {
+		t.Fatal("outside adapter root accepted")
+	}
+}

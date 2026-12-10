@@ -215,6 +215,15 @@ services:
       # only serialisation left in the metadata phase.
       AMD_M3U8_CONCURRENCY: ${AMD_M3U8_CONCURRENCY:-0}
 
+      # Experimental amcore-hiro-ts adapter spike. `python` is the supported default; the
+      # TypeScript seam is enabled only with an image that also carries the adapter build.
+      AMD_ADAPTER_MODE: ${AMD_ADAPTER_MODE:-python}
+      AMD_ADAPTER_NODE: ${AMD_ADAPTER_NODE:-/usr/local/bin/node}
+      AMD_ADAPTER_TS_ENTRY: ${AMD_ADAPTER_TS_ENTRY:-/app/adapter-ts/dist/server.js}
+      AMD_TS_DOWNLOAD_ROOT: ${AMD_TS_DOWNLOAD_ROOT:-/library}
+      AMD_TS_LANGUAGE: ${AMD_TS_LANGUAGE:-${AMD_VENDOR_LANGUAGE:-ja}}
+      AMD_TS_WRAPPER_BINARY: ${AMD_TS_WRAPPER_BINARY:-/app/adapter-ts/dist/wrapper.js}
+
       # The dedup artist scope: `loose` or `strict`, and `loose` is the spec's default.
       # Listed here rather than left to the default because a container gets its environment
       # from *this file* -- `docker compose up` passes what is written here and nothing else
@@ -253,10 +262,11 @@ services:
       # port the client already names and routes each track to one lane for its lifetime --
       # `/m3u8`, `/key` and `/lyrics` for a track must be one device's answer.
       AMD_WRAPPER_LANES: ${AMD_WRAPPER_LANES:-1}
+      AMD_WRAPPER_BINARY: ${AMD_WRAPPER_BINARY:-/opt/wrapper/wrapper-lite-rootless}
 
-      # Everything else is an ENV in the Dockerfile, deliberately, so that the values the
-      # image and the vendor config have to agree on (AMD_WRAPPER_BINARY, AMD_WRAPPER_PORT,
-      # AMD_WRAPPER_HOST, AMD_WRAPPER_BASE_DIR, AMD_DB_PATH) are asserted in exactly one place
+      # Apart from the compatibility override above, everything else is an ENV in the
+      # Dockerfile, deliberately, so that the values the image and vendor config agree on
+      # (AMD_WRAPPER_PORT, AMD_WRAPPER_HOST, AMD_WRAPPER_BASE_DIR, AMD_DB_PATH) are asserted in exactly one place
       # by hub/deploy/build_gate.py rather than restated here where a typo would be a
       # boot-time mismatch instead of a diff.
       #

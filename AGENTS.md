@@ -19,24 +19,25 @@ deleting it is a one-way, published operation — so the record is here instead.
 reading this because you want to finish the port, that is a new decision and it needs one:
 the commits are evidence about *what* a Go port would have to reproduce, not a head start.
 
-## Layout: this repo, plus two upstream trees the build clones
+## Layout: this repo, plus upstream trees the build clones
 
 | Upstream | Pin — the `ARG` in the `Dockerfile`, full 40-char SHA |
 |---|---|
 | `WorldObservationLog/AppleMusicDecrypt` | `VENDOR_COMMIT=e1fc954b1dcbe300e2f731e8dc42899d050f22e2` |
 | `itouakirai/wrapper` | `WRAPPER_COMMIT=c61dea9a09627300818a026879565a213be54b73` |
+| `SyngUp/amcore-hiro-ts` | `AMCORE_TS_COMMIT=01a3c51171287e4a0486f424f3712f202205bcc0` |
 
-**Neither tree is in this repository.** No `.gitmodules`, no gitlink, no
-`git submodule status`: the Dockerfile clones both at build time, pinned by those
+**None of those trees is in this repository.** No `.gitmodules`, no gitlink, no
+`git submodule status`: the Dockerfile clones them at build time, pinned by those
 args — full SHAs, never abbreviations (an abbreviated prefix stops resolving the
 day upstream adds a colliding object, and CI greps these `ARG NAME=value` lines,
 so keep that shape). A plain `git clone` of this repo is therefore enough to
 build the image, and `.gitignore` and `.dockerignore` both exclude
-`AppleMusicDecrypt/` and `wrapper/` as whole trees so a local checkout cannot
-enter the build context. (Docker reads only `.dockerignore` — upstream trees' own
+`AppleMusicDecrypt/` and `wrapper/` as whole trees and `adapter-ts/vendor/` as the
+amcore checkout, so a local checkout cannot enter the build context. (Docker reads only `.dockerignore` — upstream trees' own
 `.gitignore`s do not apply to the build context.)
 
-**Both pins were re-audited on 2026-11-27, and neither moved.** The vendor pin is `v3`'s tip —
+**The two original pins were re-audited on 2026-11-27, and neither moved.** The vendor pin is `v3`'s tip —
 `git ls-remote --symref` resolves HEAD to `refs/heads/v3` at `e1fc954b`, so there is nothing to
 take. The wrapper pin stands: the C-era `patch-1` branch on the same upstream was examined and
 not adopted, and adopting it is its own change rather than a pin bump. Evidence and the
@@ -127,10 +128,10 @@ is deliberately **not** a value to raise; the test asserts 23 and says why.
 
 ## `amd-hub`: the deployment
 
-`hub/` is the only code this repository owns. The two upstream trees are not
-here at all: a local `AppleMusicDecrypt/` or `wrapper/` is an untracked working
-copy that the build ignores, so an edit made there cannot reach the image and
-`git status` will not report it.
+`cmd/`, `internal/`, `hub/` and `adapter-ts/` are the code this repository owns. The upstream trees are
+not here at all: a local `AppleMusicDecrypt/`, `wrapper/` or `adapter-ts/vendor/` is an
+untracked working copy that the build ignores, so an edit made there cannot reach the image
+and `git status` will not report it.
 
 ```bash
 cp .env.example .env && $EDITOR .env        # AMD_PASSWORD is required
@@ -165,6 +166,10 @@ cd hub && uv run pytest -v                   # adapter seam + deployment contrac
   `ripper_host.py`; `E501` is deliberately off). It **is** a CI gate:
   `.github/workflows/test.yml` runs `uv run --locked ruff check .` from `hub/` before
   pytest.
+- The amcore-ts adapter has its own CI job: `cd adapter-ts && npm ci --ignore-scripts &&
+  npm run setup:amcore && npm run build && npm test`. `setup:amcore` clones the pinned
+  upstream commit into the ignored `adapter-ts/vendor/` tree; do not commit that tree or
+  edit it as a way to change upstream.
 
 ### Key invariants
 
