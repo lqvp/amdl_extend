@@ -25,8 +25,8 @@ func NewPool(specs []LaneSpec, binary, host string, logSink func(string), router
 		}
 		options := SupervisorOptions{
 			Binary: binary, BaseDir: spec.BaseDir, Host: host, Port: spec.Port,
-			DeviceInfo: spec.DeviceInfo, LogSink: sink,
-			KeepRunningWithoutAccount: prefix,
+			LogSink:                   sink,
+			KeepRunningWithoutAccount: true,
 		}
 		if configure != nil {
 			configure(&options)

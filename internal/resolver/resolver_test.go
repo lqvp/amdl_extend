@@ -15,7 +15,6 @@ const (
 	albumURL     = "https://music.apple.com/jp/album/nameless-name-single/1688539265"
 	playlistURL  = "https://music.apple.com/jp/playlist/bocchi-the-rock/pl.u-Ympg5s39LRqp"
 	artistURL    = "https://music.apple.com/jp/artist/x/1688539273"
-	videoURL     = "https://music.apple.com/jp/music-video/1800449196"
 )
 
 type fakeCatalog struct {
@@ -67,7 +66,6 @@ func TestParseAppleMusicURLKinds(t *testing.T) {
 		{albumURL, "album", "1688539265"},
 		{playlistURL, "playlist", "pl.u-Ympg5s39LRqp"},
 		{artistURL, "artist", "1688539273"},
-		{videoURL, "music-video", "1800449196"},
 	}
 	for _, test := range cases {
 		parsed := ParseAppleMusicURL(test.raw)
@@ -195,14 +193,14 @@ func TestNonAppleHostNeverCallsRealURL(t *testing.T) {
 	}
 }
 
-func TestMusicVideoNeedsNoCatalogMetadata(t *testing.T) {
-	catalog := &fakeCatalog{}
-	leaves, err := Expand(context.Background(), videoURL, "alac", "ja", catalog)
-	if err != nil {
-		t.Fatal(err)
+func TestMusicVideoURLsAreRejected(t *testing.T) {
+	if ParseAppleMusicURL("https://music.apple.com/jp/music-video/1800449196") != nil {
+		t.Fatal("music-video URL accepted")
 	}
-	if len(leaves) != 1 || !leaves[0].IsMusicVideo || len(catalog.calls) != 0 {
-		t.Fatalf("leaves=%#v calls=%v", leaves, catalog.calls)
+	catalog := &fakeCatalog{}
+	_, err := Expand(context.Background(), "https://music.apple.com/jp/music-video/1800449196", "alac", "ja", catalog)
+	if err == nil || len(catalog.calls) != 0 {
+		t.Fatalf("err=%v calls=%v", err, catalog.calls)
 	}
 }
 

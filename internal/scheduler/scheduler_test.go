@@ -15,12 +15,10 @@ import (
 )
 
 type fakeRipper struct {
-	mu         sync.Mutex
-	started    []vendorclient.RipRequest
-	events     []vendorclient.RipEvent
-	startErr   error
-	streamKind string
-	streamErr  error
+	mu       sync.Mutex
+	started  []vendorclient.RipRequest
+	events   []vendorclient.RipEvent
+	startErr error
 }
 
 func (fake *fakeRipper) StartRip(ctx context.Context, rip vendorclient.RipRequest) (string, error) {
@@ -34,15 +32,6 @@ func (fake *fakeRipper) StartRip(ctx context.Context, rip vendorclient.RipReques
 }
 
 func (fake *fakeRipper) CancelRip(ctx context.Context, ripID string) error { return nil }
-func (fake *fakeRipper) StreamKind(ctx context.Context, adamID string) (string, error) {
-	if fake.streamErr != nil {
-		return "", fake.streamErr
-	}
-	if fake.streamKind != "" {
-		return fake.streamKind, nil
-	}
-	return "hls", nil
-}
 func (fake *fakeRipper) Events(ctx context.Context, ripID string) (<-chan vendorclient.RipEvent, <-chan error, error) {
 	events := make(chan vendorclient.RipEvent, len(fake.events))
 	for _, event := range fake.events {
@@ -133,28 +122,11 @@ func TestFilesystemDuplicateSkipsBeforeRipping(t *testing.T) {
 	}
 }
 
-func TestLegacyCodecFallbackRequiresObservedLegacyStream(t *testing.T) {
-	ripper := &fakeRipper{streamKind: "legacy", events: []vendorclient.RipEvent{
-		{Type: "terminal", RipID: "rip-1", AdamID: "a1", Status: "failed", Error: "Audio codec 'alac' not found"},
-	}}
-	scheduler, store, jobID := schedulerFixture(t, wrappers.Readiness{Kind: "serving"}, ripper)
-	scheduler.codecFallback = true
-	ran, err := scheduler.RunOnce(context.Background())
-	if err != nil || !ran {
-		t.Fatalf("ran=%v err=%v", ran, err)
-	}
-	job, _ := store.Get(jobID)
-	if job.Status != "queued" || job.Codec != LegacyFallbackCodec || job.StartedAt != nil || job.Error != nil {
-		t.Fatalf("job=%#v", job)
-	}
-}
-
-func TestOrdinaryFailureDoesNotFallbackOrPark(t *testing.T) {
+func TestOrdinaryFailureDoesNotPark(t *testing.T) {
 	ripper := &fakeRipper{events: []vendorclient.RipEvent{
 		{Type: "terminal", RipID: "rip-1", AdamID: "a1", Status: "failed", Error: "catalogue exploded"},
 	}}
 	scheduler, store, jobID := schedulerFixture(t, wrappers.Readiness{Kind: "serving"}, ripper)
-	scheduler.codecFallback = true
 	ran, err := scheduler.RunOnce(context.Background())
 	if err != nil || !ran {
 		t.Fatalf("ran=%v err=%v", ran, err)

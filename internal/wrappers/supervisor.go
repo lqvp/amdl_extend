@@ -123,7 +123,6 @@ type SupervisorOptions struct {
 	MaxRestarts               int
 	StartupTimeout            time.Duration
 	AdoptExisting             bool
-	DeviceInfo                string
 	KeepRunningWithoutAccount bool
 	HTTPClient                *http.Client
 }
@@ -204,7 +203,6 @@ type Supervisor struct {
 	maxRestarts               int
 	startupTimeout            time.Duration
 	adoptExisting             bool
-	deviceInfo                string
 	keepRunningWithoutAccount bool
 	client                    *http.Client
 
@@ -248,8 +246,8 @@ func NewSupervisor(options SupervisorOptions) *Supervisor {
 		binary: options.Binary, baseDir: options.BaseDir, host: options.Host, port: options.Port,
 		logSink: options.LogSink, twofaTTL: options.TwoFATTL, maxRestarts: options.MaxRestarts,
 		startupTimeout: options.StartupTimeout, adoptExisting: options.AdoptExisting,
-		deviceInfo: options.DeviceInfo, keepRunningWithoutAccount: options.KeepRunningWithoutAccount,
-		client: options.HTTPClient, unavailable: unavailable, unavailableClosed: true,
+		keepRunningWithoutAccount: options.KeepRunningWithoutAccount,
+		client:                    options.HTTPClient, unavailable: unavailable, unavailableClosed: true,
 		secrets: map[string]struct{}{}, challenges: map[string]time.Time{},
 	}
 }
@@ -294,14 +292,6 @@ func (s *Supervisor) FailureConfirmed() bool {
 	return s.failureConfirmed
 }
 
-func (s *Supervisor) DeviceID() string {
-	if s.deviceInfo == "" {
-		return ""
-	}
-	parts := strings.Split(s.deviceInfo, "/")
-	return parts[len(parts)-1]
-}
-
 func (s *Supervisor) FailureDetail() string {
 	s.mu.Lock()
 	failure := s.failure
@@ -309,11 +299,7 @@ func (s *Supervisor) FailureDetail() string {
 	if failure == nil {
 		return ""
 	}
-	device := ""
-	if id := s.DeviceID(); id != "" {
-		device = fmt.Sprintf(" This lane's device id is %s.", id)
-	}
-	return fmt.Sprintf("%s: the wrapper said %q. Restarting cannot clear this, so it is not restarted to recover.%s To fix it, %s", FailureLabels[failure.Kind], failure.Line, device, FailureActions[failure.Kind])
+	return fmt.Sprintf("%s: the wrapper said %q. Restarting cannot clear this, so it is not restarted to recover. To fix it, %s", FailureLabels[failure.Kind], failure.Line, FailureActions[failure.Kind])
 }
 
 func (s *Supervisor) recordFailure(kind, line string, since time.Time) {
@@ -512,9 +498,6 @@ func (s *Supervisor) Login(ctx context.Context, username, password string) (Logi
 	s.rememberSecret(password)
 	s.rememberSecret(username + ":" + password)
 	argv := []string{s.binary, "--login", username + ":" + password, "--code-from-file", "--base-dir", s.baseDir}
-	if s.deviceInfo != "" {
-		argv = append(argv, "--device-info", s.deviceInfo)
-	}
 	s.emit(fmt.Sprintf("spawning %s in login mode with --code-from-file (--base-dir %s)", s.binary, s.baseDir))
 	loginChild, err := s.spawn(argv, "login")
 	if err != nil {
@@ -598,12 +581,7 @@ func (s *Supervisor) Submit2FA(challengeID, code string) error {
 }
 
 func (s *Supervisor) twoFAFile() (string, error) {
-	chroot := filepath.Join(filepath.Dir(s.binary), "rootfs")
-	if stat, err := os.Stat(chroot); err != nil || !stat.IsDir() {
-		return "", SupervisorError{fmt.Sprintf("%s is not a directory, so there is nowhere to put the 2FA file; only rootfs launchers can receive a code from the hub", chroot)}
-	}
-	relative := strings.TrimPrefix(filepath.Clean(s.baseDir), string(filepath.Separator))
-	return filepath.Join(chroot, relative, twoFAFilename), nil
+	return filepath.Join(s.baseDir, twoFAFilename), nil
 }
 
 func (s *Supervisor) discardTwoFAFile(why string) bool {
@@ -689,9 +667,6 @@ func (s *Supervisor) spawnService(ctx context.Context) error {
 	}
 	port := s.pickPort()
 	argv := []string{s.binary, "--base-dir", s.baseDir, "--host", s.host, "--port", fmt.Sprint(port)}
-	if s.deviceInfo != "" {
-		argv = append(argv, "--device-info", s.deviceInfo)
-	}
 	s.mu.Lock()
 	s.boundPort = port
 	s.mu.Unlock()
@@ -719,7 +694,7 @@ func (s *Supervisor) spawn(argv []string, label string) (*child, error) {
 	if err := command.Start(); err != nil {
 		_ = reader.Close()
 		_ = writer.Close()
-		return nil, SupervisorError{fmt.Sprintf("could not start the wrapper launcher %s: %v. The launcher must exist and be executable, and its parent directory must contain the rootfs it chroots into", s.binary, err)}
+		return nil, SupervisorError{fmt.Sprintf("could not start the wrapper shim %s: %v. The shim must exist and be executable", s.binary, err)}
 	}
 	c := &child{cmd: command, label: label, spawnedAt: time.Now(), done: make(chan struct{}), stdoutWriter: writer, scannerDone: make(chan struct{}), twofaChannel: make(chan struct{})}
 	go s.pumpOutput(c, reader)
@@ -786,7 +761,6 @@ func (s *Supervisor) pickPort() int {
 func (s *Supervisor) waitReady(ctx context.Context) error {
 	deadline := time.Now().Add(s.startupTimeout)
 	lastDetail := "no probe was completed"
-	servingWithoutRegions := false
 	for {
 		if err := s.raiseIfDead(); err != nil {
 			return err
@@ -802,12 +776,13 @@ func (s *Supervisor) waitReady(ctx context.Context) error {
 		if err == nil {
 			lastDetail = result.detail
 			if result.usable {
-				if ReadinessOfStatus(result.data).Kind == "serving" {
+				readiness := ReadinessOfStatus(result.data)
+				if readiness.Kind == "serving" {
 					return nil
 				}
-				if !servingWithoutRegions {
-					servingWithoutRegions = true
+				if readiness.Kind == "no-account" {
 					s.emit(fmt.Sprintf("the wrapper is serving on %s but reports no regions: it is up and healthy, there is just no Apple account logged in on it yet", s.statusURL()))
+					return NoAccountLoggedIn{SupervisorError{fmt.Sprintf("no account is logged in on the wrapper at %s: it is up and answering /status, but regions is empty, so it cannot serve a download. Log in and start it again", s.statusURL())}}
 				}
 			}
 		} else {
@@ -823,9 +798,6 @@ func (s *Supervisor) waitReady(ctx context.Context) error {
 		if !sleepContext(ctx, minDuration(PollInterval, remaining)) {
 			return ctx.Err()
 		}
-	}
-	if servingWithoutRegions {
-		return NoAccountLoggedIn{SupervisorError{fmt.Sprintf("no account is logged in on the wrapper at %s: it is up and answering /status, but regions is empty, so it cannot serve a download. Log in and start it again", s.statusURL())}}
 	}
 	tail := ""
 	s.mu.Lock()
@@ -1082,23 +1054,7 @@ func (s *Supervisor) classifyTail(c *child) {
 }
 
 func (s *Supervisor) diagnoseTail(c *child) string {
-	text := c.tailText()
-	checks := []struct{ needle, explanation string }{
-		{"unshare:", "the kernel refused to create the namespaces; the container needs security_opt: [seccomp:unconfined, systempaths=unconfined]"},
-		{"mount proc failed", "mounting a fresh procfs inside the user namespace was refused; that is the /proc over-mount that systempaths=unconfined removes"},
-		{"mount /dev/urandom failed", "the random device could not be bound into the chroot"},
-		{"mkdir ./rootfs", "the launcher could not create its own rootfs entries, which is what a uid-mismatched bind mount looks like"},
-		{"open ./rootfs", "the rootfs is not readable by the mapped uid"},
-		{"chroot", "the chroot into ./rootfs was refused"},
-		{"execve", "the payload could not be exec'd; usually a library mismatch"},
-		{"uid_map", "the user-namespace id map could not be written"},
-	}
-	for _, check := range checks {
-		if strings.Contains(text, check.needle) {
-			return " " + check.explanation + "."
-		}
-	}
-	if strings.Contains(text, "received signal 15") {
+	if strings.Contains(c.tailText(), "received signal 15") {
 		return " The child signalled itself after a bind failure; check whether the port was already occupied."
 	}
 	return ""

@@ -66,9 +66,6 @@ func TestJobWindowCountsAndGet(t *testing.T) {
 	if row["id"].(float64) != float64(id) || row["url_type"] != "album" || row["force"] != false {
 		t.Fatalf("row=%#v", row)
 	}
-	if _, fabricated := row["is_music_video"]; fabricated {
-		t.Fatal("is_music_video fabricated")
-	}
 	if _, missing := row["estimated_bytes"]; !missing {
 		t.Fatal("estimated_bytes missing")
 	}

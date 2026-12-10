@@ -138,9 +138,6 @@ export class RipManager {
   private async metadataFor(request: RipRequestShape): Promise<CatalogSong | undefined> {
     const storefront = request.storefront || "us";
     try {
-      if (request.is_music_video) {
-        return await this.core.ampApi.getMusicVideo(storefront, request.adam_id);
-      }
       return await this.core.ampApi.getSong(storefront, request.adam_id);
     } catch {
       return undefined;
@@ -151,7 +148,7 @@ export class RipManager {
     const request = record.request;
     try {
       if (request.codec === "aac-legacy") {
-        throw new Error("Audio codec 'aac-legacy' not found: the amcore-hiro-ts spike supports only HLS/FairPlay renditions, not Widevine .m4p");
+        throw new Error("Audio codec 'aac-legacy' not found: amcore-hiro-ts supports only HLS/FairPlay renditions, not Widevine .m4p");
       }
       await this.core.manager.reload();
       const metadata = await this.metadataFor(request);
@@ -185,44 +182,43 @@ export class RipManager {
       };
 
       const requestedCodec = request.codec.trim().toLowerCase();
-      if (!request.is_music_video) {
-        const resolved = await this.core.resolver.resolve({
-          id: request.adam_id,
-          kind: "catalog",
-          quality: qualityFor(request.codec),
-          storefront: request.storefront || undefined,
-          signal: record.abort.signal,
-        });
-        // amcore's quality tiers deliberately fall back (ALAC -> AAC -> HE). The
-        // hub's codec selector is exact: a miss must surface as the existing
-        // "codec not found" failure so the scheduler can apply aac-legacy policy.
-        if (resolved.codec !== requestedCodec) {
-          throw new Error(`Audio codec '${requestedCodec}' not found`);
-        }
+      const resolved = await this.core.resolver.resolve({
+        id: request.adam_id,
+        kind: "catalog",
+        quality: qualityFor(request.codec),
+        storefront: request.storefront || undefined,
+        signal: record.abort.signal,
+      });
+      // amcore's quality tiers deliberately fall back (ALAC -> AAC -> HE). The
+      // hub's codec selector is exact.
+      if (resolved.codec !== requestedCodec) {
+        throw new Error(`Audio codec '${requestedCodec}' not found`);
       }
 
       const common = {
         storefront: request.storefront || undefined,
         songMeta: metadata,
         embedCover: true,
-        embedLyrics: !request.is_music_video,
-        sidecarLyrics: request.is_music_video ? [] : ["lrc" as const],
+        embedLyrics: true,
+        sidecarLyrics: ["lrc" as const],
         lyricsOptions: { language: request.language || this.core.config.language },
         segmentConcurrency: this.core.config.segmentConcurrency,
         signal: record.abort.signal,
         onProgress,
       };
-      const downloaded = request.is_music_video
-        ? await this.core.downloader.downloadMusicVideo(request.adam_id, common)
-        : await this.core.downloader.downloadTrack(request.adam_id, {
-            ...common,
-            quality: qualityFor(request.codec),
-          });
+      const downloaded = await this.core.downloader.downloadTrack(request.adam_id, {
+        ...common,
+        quality: qualityFor(request.codec),
+      });
 
-      if (!request.is_music_video && downloaded.codec !== requestedCodec) {
+      if (downloaded.codec !== requestedCodec) {
         throw new Error(`Audio codec '${requestedCodec}' not found`);
       }
       await writeAtomic(target.filePath, downloaded.data, record.id);
+      if (downloaded.cover && downloaded.cover.byteLength > 0) {
+        const png = downloaded.cover[0] === 0x89 && downloaded.cover[1] === 0x50 && downloaded.cover[2] === 0x4e && downloaded.cover[3] === 0x47;
+        await writeAtomic(path.join(target.directory, png ? "cover.png" : "cover.jpg"), downloaded.cover, record.id);
+      }
       await writeSidecars(target, downloaded.sidecars);
       this.terminal(record, "done", "", downloaded.data.byteLength);
     } catch (error) {

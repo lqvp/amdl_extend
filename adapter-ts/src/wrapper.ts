@@ -1,9 +1,8 @@
 #!/usr/bin/env node
-// wrapper-lite-rootless-compatible shim used by the amcore-ts spike. It keeps
+// wrapper-lite-rootless-compatible shim used by the TypeScript adapter. It keeps
 // the hub's existing process supervision contract while moving login and
 // serving into amcore-hiro-ts account state.
 
-import fs from "node:fs";
 import fsp from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
@@ -42,7 +41,7 @@ async function serve(baseDir: string, host: string, port: number): Promise<void>
           envelope(response, { regions: await accountRegions(manager) });
           return;
         }
-        envelope(response, {}, `${url.pathname} is not implemented by the amcore-ts spike`, 1);
+        envelope(response, {}, `${url.pathname} is not implemented by the amcore-ts wrapper shim`, 1);
       } catch (error) {
         envelope(response, {}, error instanceof Error ? error.message : String(error), 1);
       }
@@ -55,10 +54,8 @@ async function serve(baseDir: string, host: string, port: number): Promise<void>
   console.log(`amcore-ts wrapper shim serving on ${host}:${port}`);
 }
 
-function twoFAPath(binaryPath: string, baseDir: string): string {
-  const binaryDir = path.dirname(fs.realpathSync(binaryPath));
-  const relative = path.resolve(baseDir).replace(/^\/+/, "");
-  return path.join(binaryDir, "rootfs", relative, "2fa.txt");
+function twoFAPath(baseDir: string): string {
+  return path.join(path.resolve(baseDir), "2fa.txt");
 }
 
 async function waitFor2FACode(filePath: string, timeoutMs = 58_000): Promise<string> {
@@ -99,7 +96,7 @@ async function login(args: string[], baseDir: string): Promise<void> {
   const password = credentials.slice(separator + 1);
   const manager = await openManager(baseDir);
   await discardLegacyPlaybackAccount(manager, username);
-  const codePath = twoFAPath(process.argv[1] ?? "", baseDir);
+  const codePath = twoFAPath(baseDir);
   await fsp.mkdir(path.dirname(codePath), { recursive: true });
   let prompted = false;
   await manager.login(username, password, {

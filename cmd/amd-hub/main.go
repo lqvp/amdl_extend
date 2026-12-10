@@ -39,12 +39,7 @@ func run() int {
 		logger.Error("configuration error", "error", err)
 		return 1
 	}
-	if settings.AdapterMode == "python" {
-		if err := config.ValidateDownloadRoot(settings.VendorConfig, settings.LibraryRoots); err != nil {
-			logger.Error("vendor download path error", "error", err)
-			return 1
-		}
-	} else if err := config.ValidateStaticDownloadRoot(settings.AdapterTSRoot, settings.LibraryRoots); err != nil {
+	if err := config.ValidateStaticDownloadRoot(settings.AdapterTSRoot, settings.LibraryRoots); err != nil {
 		logger.Error("amcore-ts download path error", "error", err)
 		return 1
 	}
@@ -71,9 +66,9 @@ func run() int {
 
 	wrapperBinary := wrapperBinaryFor(settings)
 	laneSpecs, err := wrappers.LaneSpecs(wrappers.LaneSettings{
-		WrapperLanes: settings.WrapperLanes, RipConcurrency: settings.RipConcurrency,
-		WrapperBaseDir: settings.WrapperBaseDir, WrapperPort: settings.WrapperPort, WrapperBinary: wrapperBinary,
-	}, "")
+		WrapperLanes:   settings.WrapperLanes,
+		WrapperBaseDir: settings.WrapperBaseDir, WrapperPort: settings.WrapperPort,
+	})
 	if err != nil {
 		logger.Error("wrapper lane configuration error", "error", err)
 		return 1
@@ -92,8 +87,8 @@ func run() int {
 	if err := wrapperPool.Start(context.Background()); err != nil {
 		wrapperState.SetStartupError(err.Error())
 		// A fresh install has no Apple account, and the queue page is how that gets fixed.
-		// Match the Python hub: record the start failure and keep serving rather than
-		// making the whole hub unreachable before login can happen.
+		// Record the start failure and keep serving rather than making the whole
+		// hub unreachable before login can happen.
 		publishLog(fmt.Sprintf("the wrapper did not start: %v", err))
 	}
 
@@ -209,7 +204,7 @@ func run() int {
 			return resolver.Expand(ctx, parentURL, codec, language, adapterClient)
 		},
 		Readiness: readinessProbe, Duplicate: duplicateCheck,
-		Concurrency: settings.RipConcurrency, CodecFallback: settings.CodecFallback,
+		Concurrency:     settings.RipConcurrency,
 		NotificationURL: settings.NotifyWebhookURL,
 		Hooks: scheduler.Hooks{
 			PublishJob: publishJob,
@@ -307,17 +302,11 @@ func run() int {
 }
 
 func wrapperBinaryFor(settings *config.Settings) string {
-	if settings.AdapterMode == "amcore-ts" {
-		return settings.AdapterTSWrapper
-	}
-	return settings.WrapperBinary
+	return settings.AdapterTSWrapper
 }
 
 func adapterCommandFor(settings *config.Settings) []string {
-	if settings.AdapterMode == "amcore-ts" {
-		return []string{settings.AdapterNode, settings.AdapterTSEntry}
-	}
-	return []string{settings.AdapterPython, "-m", "vendor_adapter.app"}
+	return []string{settings.AdapterNode, settings.AdapterTSEntry}
 }
 
 func checkDuplicate(ctx context.Context, scanCache *library.ScanCache, client *vendorclient.Client, leaf jobs.Leaf, artistScope string) (string, bool, error) {

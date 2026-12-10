@@ -35,7 +35,7 @@ func TestNormalizeGoldenCases(t *testing.T) {
 		{"prefix punctuation only unusable", "1-01 ...", "", "1-01 ..."},
 		{"unicode decimal digits are track numbers", "١. Title", "title", "١. title"},
 		{"unicode digit pair is a track number", "١-٢ Title", "title", "١-٢ title"},
-		{"file separator is python whitespace", "A\x1cB", "a b", "a b"},
+		{"file separator is legacy whitespace", "A\x1cB", "a b", "a b"},
 		{"unicode whitespace in prefix", "١\u2000Title", "title", "١ title"},
 		{"decomposed accent", "Cafe\u0301", "café", "café"},
 	}

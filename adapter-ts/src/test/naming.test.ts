@@ -11,7 +11,6 @@ const rip = {
   language: "ja",
   url: "https://music.apple.com/jp/song/x/123",
   storefront: "jp",
-  is_music_video: false,
   force: false,
 };
 

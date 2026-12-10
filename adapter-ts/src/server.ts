@@ -2,7 +2,6 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { accountRegions } from "./accounts.js";
 import { catalogCall, resolveRealUrl } from "./catalog.js";
 import { renderSongFilename, type RipRequestShape } from "./naming.js";
 import { RipManager, type RipEvent } from "./rips.js";
@@ -64,19 +63,6 @@ function streamEvents(record: NonNullable<ReturnType<RipManager["get"]>>, respon
   response.on("close", () => record.subscribers.delete(subscriber));
 }
 
-async function streamKind(core: CoreRuntime, adamID: string): Promise<string> {
-  try {
-    await core.manager.reload();
-    const dispatch = await core.manager.client().dispatch(adamID);
-    const pathname = new URL(dispatch.masterUrl).pathname.toLowerCase();
-    if (pathname.endsWith(".m3u8")) return "hls";
-    if (pathname.endsWith(".m4p")) return "legacy";
-    return "unknown";
-  } catch {
-    return "none";
-  }
-}
-
 export function createAdapterServer(core: CoreRuntime, authToken: string): http.Server {
   const rips = new RipManager(core);
   return http.createServer((request, response) => {
@@ -95,15 +81,6 @@ export function createAdapterServer(core: CoreRuntime, authToken: string): http.
         }
         if (method === "GET" && url.pathname === "/v1/region-language") {
           sendJson(response, 200, { language: core.config.language });
-          return;
-        }
-        if (method === "GET" && url.pathname === "/v1/wrapper-status") {
-          sendJson(response, 200, { regions: await accountRegions(core.manager) });
-          return;
-        }
-        const streamMatch = url.pathname.match(/^\/v1\/stream-kind\/([^/]+)$/u);
-        if (method === "GET" && streamMatch) {
-          sendJson(response, 200, { kind: await streamKind(core, decodeURIComponent(streamMatch[1]!)) });
           return;
         }
         if (method === "POST" && url.pathname === "/v1/catalog/real-url") {

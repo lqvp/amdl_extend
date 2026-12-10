@@ -1,328 +1,62 @@
-# amd-hub -- the whole thing is one service.
+# amd-hub: one Go hub process plus its pure-TypeScript amcore-hiro-ts adapter.
 #
-#   cp .env.example .env      # then put AMD_PASSWORD in it
-#   docker compose up -d --build
-#   docker compose logs -f amd-hub
-#   open http://<this-host>:8080/
-#
-# Every value the operator is expected to change lives in .env, not here, so that this file
-# stays a reviewable record of the deployment's *shape* rather than of one host's paths.
+# Copy `.env.example` to `.env` first. Compose interpolates this whole file before
+# it reads even the build block, and the two required values below intentionally
+# fail fast rather than inventing a library path or a shared password.
 
 services:
   amd-hub:
     build:
-      # The workspace root, because hub/hub/ripper_host.py derives the vendor root as
-      # parents[2] / "AppleMusicDecrypt" and hub/deploy/build_gate.py asserts the result.
-      # A context of ./hub would not contain AppleMusicDecrypt/ or wrapper/ at all.
       context: .
       dockerfile: Dockerfile
       args:
-        # Region metadata language, baked into <vendor>/config.toml at build time. Upstream's
-        # example ships zh-Hant-HK; this operator's own config.toml is ja. It is an ARG rather
-        # than a hardcoded sed because it is a per-account preference, not a property of the
-        # build -- change it here and `docker compose build` again.
-        AMD_VENDOR_LANGUAGE: ${AMD_VENDOR_LANGUAGE:-ja}
-        # The library, in one place: this is both what the client writes into and what the
-        # hub scans. See the volumes block for why they have to be the same tree, and why
-        # this is stated rather than defaulted -- a default loses to `.env`, and that is how
-        # 3,670 albums ended up mounted and unscanned once already.
+        # Container-side library/write root. Keep it in step with the bind target
+        # and AMD_LIBRARY_ROOTS below; all three are /library in the supported
+        # single-root deployment.
         AMD_DOWNLOAD_ROOT: /library
-        # Spelled as upstream's Dockerfile and compose.yaml spell it, so the two builds of the
-        # same wrapper read the same. Stated here rather than left to the Dockerfile default
-        # for the same reason as the other two args: the value that decides what gets compiled
-        # should be visible in the one place an operator already looks. It is not a knob to
-        # turn -- the `b` suffix and the wrapper's hardcoded `./android-ndk-r23b/` both stop
-        # anything but 23. See the ARG in the Dockerfile.
-        NDK_VERSION: 23
+        # Backwards-compatible build-time default for the adapter metadata
+        # language. Runtime composition below prefers AMD_TS_LANGUAGE and falls
+        # back to this older variable, so existing .env files keep working.
+        AMD_VENDOR_LANGUAGE: ${AMD_VENDOR_LANGUAGE:-ja}
 
-    # 8080 only. The wrapper's 12340 is deliberately NOT published: it is an unauthenticated
-    # HTTP API that serves decrypted audio, so reaching it from the LAN would be a data leak
-    # rather than a feature. It is bound to 127.0.0.1 inside the container, which
-    # is a different loopback from the host's.
     ports:
       - "${AMD_HTTP_PORT:-8080}:8080"
 
-    # No `network_mode: host`, and this is not a style preference. The launcher does *not*
-    # unshare a network namespace (wrapper-lite-rootless.c:44 has no CLONE_NEWPID's sibling,
-    # CLONE_NEWNET), so it binds in whatever netns it inherited. On the host that is the whole
-    # loopback -- which is already occupied by the operator's own wrapper QEMU instance on
-    # 127.0.0.1:12340, and a failed bind makes the payload signal *itself*, producing a log
-    # line identical to an external kill. The default bridge network gives the
-    # container its own netns, which closes that whole class of collision.
-    #
-    # The corollary is that `ports:` above is a one-way door for the wrapper: anything that
-    # put the container on the host network would re-expose 12340.
-    #
-    # No `user:`, and that is load-bearing too. The launcher unshare(CLONE_NEWUSER)s with a
-    # single-uid map ("0 0 1") before it touches the filesystem, which leaves any file owned
-    # by another uid unmapped; a rootfs owned by uid 1000 is unwritable to the child even
-    # under CAP_DAC_OVERRIDE. The image COPYs the rootfs so it is root-owned,
-    # and the container therefore has to run as root to match. Running as root inside an
-    # unprivileged container is not the same thing as `privileged`, and the capabilities
-    # below are still the docker defaults.
-    # PID 1 is the hub, and it does not reap every wrapper child (a stop once failed with a
-    # zombie PID that could not be killed). tini reaps and forwards signals; it changes no
-    # uid, capability or namespace fact.
-    init: true
-
-    security_opt:
-      # Both, and both are required. This is the measured answer to "can the rootless launcher
-      # run as a child process in a container", not a guess:
-      #
-      #   seccomp only                 -> mount proc failed: EPERM   FAILS
-      #   systempaths only             -> unshare: EPERM            FAILS
-      #   seccomp + systempaths        -> works
-      #   seccomp + cap_add SYS_ADMIN  -> mount proc failed: EPERM   FAILS
-      #
-      # Docker over-mounts 12 paths under /proc, and the
-      # launcher mounts its own procfs inside its user namespace; the kernel's
-      # mount_too_revealing() check refuses because of the hidden existing mounts. It is a
-      # visibility judgement, not a privilege one, which is why cap_add cannot fix it -- and
-      # why no cap_add appears here, having been proven useless.
-      - seccomp:unconfined
-      # THE HARDENING REDUCTION, stated plainly because it is a real one.
-      # systempaths=unconfined removes Docker's /proc masking, so inside this container
-      # /proc/{bus,fs,irq,sys} become read-write and the /dev/null binds over
-      # /proc/{kcore,keys,timer_list,interrupts} are removed. The material exposure is that a
-      # root process in here can write arbitrary /proc/sys tunables -- including
-      # /proc/sys/kernel/sysrq, which together with the now-writable /proc/sysrq-trigger
-      # gives reboot, crash and signal-all-tasks (sysrq is 16 on this host, i.e. bit 4 only,
-      # so the trigger alone is close to harmless; it is the combination that is not).
-      # /proc/kcore is NOT a live leak here: CapEff has no CAP_SYS_RAWIO, so reads return
-      # EPERM. The risk is conditional on that capability being added later.
-      #
-      # What it is traded against: not `privileged`, no added capabilities,
-      # and exactly one published port. If you need stronger isolation than that, the fallback
-      # is §3.1's two-container topology, not a bigger security_opt list.
-      - systempaths=unconfined
-
     volumes:
-      # --- The library, and REQUIRED ----------------------------------------------
-      #
-      # This is both the scan root and the download target. It is one directory on purpose:
-      # if the client wrote somewhere the scan does not read, every track would download
-      # twice, and nothing anywhere would say so. `AMD_DOWNLOAD_ROOT` below states the same
-      # path a second time, inside the image, because `dirPathFormat` is baked into
-      # `<vendor>/config.toml` at build time and cannot be read from the environment.
-      #
-      # Which host directory that is, is the operator's: AMD_LIBRARY_HOST in `.env`, and it
-      # can be any directory at all. A separate external volume is one convenient choice, not
-      # a requirement, and a machine with only an internal disk runs this unchanged.
-      #
-      # `create_host_path: false` is load-bearing. Compose's short bind syntax creates the
-      # host path when it is missing -- so with the path absent the stack would otherwise
-      # start happily against a directory Docker had just mkdir'd, mount it as an empty
-      # library, and re-download every album with no error anywhere. An empty root reads as
-      # healthy: `degraded_roots` covers a root that cannot be *read*, not one that was never
-      # populated. This makes an absent directory a failed start instead, which is the
-      # honest answer now that the library lives there.
-      #
-      # Point AMD_LIBRARY_HOST at a path you manage, and prefer a symlink you own over the
-      # /run/media/<UUID>/ automount target it may point at. The UUID path is udev's: it
-      # disappears on unmount and changes if the volume is reformatted, so a compose file
-      # naming it is a file that silently rots. Docker resolves a symlink on the host before
-      # the mount exists inside the container, so the two are equivalent while it is up.
+      # The operator's music library. `create_host_path: false` is deliberate:
+      # Docker must not turn a typo or an unmounted disk into an empty library
+      # that scans as healthy and re-downloads everything.
       - type: bind
         source: ${AMD_LIBRARY_HOST:?set AMD_LIBRARY_HOST in .env to the host directory that holds your music library}
         target: /library
         bind:
           create_host_path: false
 
-      # The hub's own state: hub.db, the only thing the hub persists. A named
-      # volume, not a bind mount: it is ours and nothing outside should touch it.
+      # Hub state: hub.db, adapter socket and the amcore account/device state.
+      # This is a host path rather than a named volume because losing it is
+      # visible and because operators commonly inspect or back up ./data.
       - ./data/hub-data:/data
 
-      # The Apple token database, and this one is NOT under /data -- which is worth being
-      # explicit about, because the plan's compose comment claims otherwise and it is wrong.
-      # The launcher chroots into its own rootfs before it resolves --base-dir
-      # (wrapper-lite-rootless.c:131-142), so `--base-dir /data/wrapper` means
-      # <rootfs>/data/wrapper *inside the chroot*, i.e.
-      # /opt/wrapper/rootfs/data/wrapper/mpl_db on this side. It cannot be the /data mount
-      # above, and the two are in different namespaces.
-      #
-      # So it gets its own volume, and it needs one: without it the token database lives in
-      # the image's writable layer, and `docker compose down && up` throws the Apple account
-      # away and demands a full 2FA login again. Two volumes rather than one mounted twice,
-      # because these two trees have nothing to do with each other and giving them one owner
-      # each is what stops a `docker volume rm` aimed at the wrong one.
-      - ./data/wrapper-data:/opt/wrapper/rootfs/data
-
     environment:
-      # The hub's own login password. Required, with no default, because a shared LAN
-      # appliance with an empty password is not an appliance.
       AMD_PASSWORD: ${AMD_PASSWORD:?set AMD_PASSWORD in .env, e.g. cp .env.example .env}
       AMD_BIND: 0.0.0.0
       AMD_PORT: "8080"
-
-      # Every root in the list is scanned, and the order changes nothing: `scan_roots` builds
-      # one index across all of them, so a track in root 2 is found whichever root is listed
-      # first. (An earlier version of this comment claimed the opposite -- that reordering
-      # would make dedup read a different tree than the client writes to. Measured on the real
-      # two-root library, both orders return identical `matched` and `resolved`, because
-      # `library_roots[0]` is read only by the build gate and never at runtime.)
-      #
-      # The write root MUST be in this list, and that is the real hazard. The image bakes
-      # `<vendor>/config.toml`'s `dirPathFormat` as ${AMD_DOWNLOAD_ROOT}/{album_artist}/{album}
-      # -- upstream's example is relative, and a relative value resolves against
-      # AppleMusicDecrypt/ instead of the mount -- so the client always writes to /library.
-      # Name a different root here and downloads land in a tree nothing ever scans: every
-      # track re-downloads, forever, with no error. No build can catch an operator-edited
-      # value, so the Go hub validates containment at boot and refuses to start,
-      # naming both this write path and the configured scan roots.
-      #
-      # There is only one root, so nothing about a drive being absent applies. An unreadable
-      # root is reported as degraded, but a root that is a silently empty mount point is
-      # not -- which is why the bind above sets `create_host_path: false` and fails the start
-      # instead, and why the library page carries a per-root album count.
-      # Not an interpolation on purpose. It looked right and was not: a default only
-      # applies when the variable is unset, and compose reads `.env` for interpolation --
-      # where an operator's `AMD_LIBRARY_ROOTS` would win, the scan would read a tree the
-      # client never writes into, and every track would re-download for ever. That is the
-      # failure this design is most careful about, and it shipped once already. Stated here,
-      # matching `AMD_DOWNLOAD_ROOT` above.
       AMD_LIBRARY_ROOTS: /library
-
-      # Optional. Unset means "generate one per process", which is safe -- a missing secret
-      # must not degrade into a constant shipped in the image -- but it means every container
-      # restart logs the browser out. `openssl rand -hex 32` in .env fixes that.
       AMD_SESSION_SECRET: ${AMD_SESSION_SECRET:-}
-
-      # How many tracks to rip at once. 4 is the default and the number to leave alone
-      # unless a measurement says otherwise: a 41.8 MB ALAC track spends 6.1 s of its 9.8 s
-      # waiting on the wrapper's lyrics/album/codec round-trip before a byte of audio moves,
-      # and the audio itself then crosses at ~41 MB/s in about a second -- so almost all of a
-      # serial queue's wall clock is waiting, and overlapping four rips recovers most of it.
-      #
-      # This is an interpolation *because* it is safe to interpolate: it names a concurrency,
-      # not a path, and the two failure modes `AMD_LIBRARY_ROOTS` above is built to avoid (a
-      # value from `.env` silently disagreeing with one baked into the image) cannot happen to
-      # a number the image does not also hold. `AMD_RIP_CONCURRENCY=1` restores the old
-      # one-track-at-a-time behaviour; 0 or less is refused at startup rather than quietly
-      # claiming work it never started.
       AMD_RIP_CONCURRENCY: ${AMD_RIP_CONCURRENCY:-4}
-
-      # Availability fallback: a track whose wrapper `/m3u8` is a legacy `.m4p` rather than an
-      # HLS master cannot be fetched by the client's HLS path, and used to be failed as "codec
-      # not found" even though it exists. `1` (the default) retries such a track once as
-      # `aac-legacy`, which is a different, Widevine-based path; the queue row's codec changes
-      # so the fallback is visible. It is AAC, not the lossless codec that was asked for, so
-      # an operator who wants lossless-or-nothing sets `0`.
-      AMD_CODEC_FALLBACK: ${AMD_CODEC_FALLBACK:-1}
-
-      # The client's `/m3u8` concurrency. `0` (the default) is auto:
-      # `max(2, AMD_WRAPPER_LANES)`. The vendor default of 2 is sized for one lite instance;
-      # with lanes the client's requests spread over several VMs, and this semaphore was the
-      # only serialisation left in the metadata phase.
-      AMD_M3U8_CONCURRENCY: ${AMD_M3U8_CONCURRENCY:-0}
-
-      # Experimental amcore-hiro-ts adapter spike. `python` is the supported default; the
-      # TypeScript seam is enabled only with an image that also carries the adapter build.
-      AMD_ADAPTER_MODE: ${AMD_ADAPTER_MODE:-python}
-      AMD_ADAPTER_NODE: ${AMD_ADAPTER_NODE:-/usr/local/bin/node}
-      AMD_ADAPTER_TS_ENTRY: ${AMD_ADAPTER_TS_ENTRY:-/app/adapter-ts/dist/server.js}
-      AMD_TS_DOWNLOAD_ROOT: ${AMD_TS_DOWNLOAD_ROOT:-/library}
       AMD_TS_LANGUAGE: ${AMD_TS_LANGUAGE:-${AMD_VENDOR_LANGUAGE:-ja}}
-      AMD_TS_WRAPPER_BINARY: ${AMD_TS_WRAPPER_BINARY:-/app/adapter-ts/dist/wrapper.js}
-
-      # The dedup artist scope: `loose` or `strict`, and `loose` is the spec's default.
-      # Listed here rather than left to the default because a container gets its environment
-      # from *this file* -- `docker compose up` passes what is written here and nothing else
-      # from `.env`, which compose reads only for interpolation -- so an operator who
-      # followed .env.example and set `AMD_DEDUP_ARTIST_SCOPE=strict` used to get `loose`
-      # back with no error anywhere. `load_settings` refuses any third value rather than
-      # degrading, which is why the default is stated instead of passed through empty.
-      # §7.4 is the trade, and `skip_reason` always names the paths that matched so a human
-      # can overrule it either way.
+      AMD_NOTIFY_WEBHOOK_URL: ${AMD_NOTIFY_WEBHOOK_URL:-}
       AMD_DEDUP_ARTIST_SCOPE: ${AMD_DEDUP_ARTIST_SCOPE:-loose}
 
-      # Where to POST when the queue empties. Empty by default, and an empty URL is the
-      # silence the hub had before this existed: `scheduler._announce_if_idle` returns
-      # without a request, so leaving it unset costs nothing and needs no other switch.
-      # Interpolated for the same reason as the two above -- unlisted means unreachable, and
-      # this setting's whole failure mode is a container that looks configured and never
-      # sends anything.
-      AMD_NOTIFY_WEBHOOK_URL: ${AMD_NOTIFY_WEBHOOK_URL:-}
-
-      # How many wrapper lanes to run. One by default, which is the deployment this repository
-      # has always shipped: one wrapper process, one Apple device, one account session. Above
-      # one, each lane is a *separate device* as far as Apple is concerned, and therefore
-      # consumes one of the ten slots an Apple ID authorises -- so this is an explicit choice
-      # with a cost, not a performance dial to nudge upward.
-      #
-      # The mechanism is worth one paragraph, because the naive version does not work. Two
-      # `wrapper-lite` processes with different base directories are still *one* device: the
-      # Android ID that identifies it is derived from the account's username, so both compute
-      # the same value. `AMD_WRAPPER_LANES` therefore also gives each lane above the first a
-      # distinct `--device-info`, generated once and kept in that lane's base directory so a
-      # restart does not spend a fresh device slot. Lane 0 gets no override at all, so an
-      # existing deployment keeps the identity it has already registered.
-      #
-      # The client cannot be told any of this: its wrapper URL is baked into the image's
-      # `config.toml` and its HTTP client is a process-wide singleton. So the hub serves the
-      # port the client already names and routes each track to one lane for its lifetime --
-      # `/m3u8`, `/key` and `/lyrics` for a track must be one device's answer.
-      AMD_WRAPPER_LANES: ${AMD_WRAPPER_LANES:-1}
-      AMD_WRAPPER_BINARY: ${AMD_WRAPPER_BINARY:-/opt/wrapper/wrapper-lite-rootless}
-
-      # Apart from the compatibility override above, everything else is an ENV in the
-      # Dockerfile, deliberately, so that the values the image and vendor config agree on
-      # (AMD_WRAPPER_PORT, AMD_WRAPPER_HOST, AMD_WRAPPER_BASE_DIR, AMD_DB_PATH) are asserted in exactly one place
-      # by hub/deploy/build_gate.py rather than restated here where a typo would be a
-      # boot-time mismatch instead of a diff.
-      #
-      # The rule that decides which list a setting belongs in: *every* `AMD_*` name
-      # `load_settings` reads has to appear in this `environment:` block or as an `ENV` in
-      # the Dockerfile. `.env.example` alone does not count, because an operator's `.env`
-      # reaches the container only through an interpolation written here -- and a name that
-      # is in neither place is a setting that exists in the code and nowhere in the
-      # deployment. `test_every_setting_load_settings_reads_is_somewhere_in_the_deployment`
-      # holds that rule, and `AMD_DEDUP_ARTIST_SCOPE` and `AMD_NOTIFY_WEBHOOK_URL` were the
-      # two names missing it. The old version of that test could not tell: it accepted a
-      # commented line in `.env.example` as "documented", which is how a webhook that never
-      # fired shipped looking configured.
-
-    # SINGLE PROCESS, and it is not configurable from here.
-    #
-    # The Go entrypoint is deliberately one process. It owns the event broker, job store,
-    # leaf registry, scheduler and session generation in memory, so a replica or scale
-    # setting would create independent schedulers and session generations rather than extra
-    # capacity. Scaling out needs an out-of-process broker and a real session table first,
-    # not a number in a YAML file.
-    #
-    # Do not reach for `deploy.replicas` or a `--scale` to "use the other cores". See above.
-
     healthcheck:
-      # The one route that answers without a session, which is the only reason it is the
-      # right target: this check runs before anybody has logged in, and /api/status would be
-      # a 401 that looked like a broken container.
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/health"]
-      # start_period is not decoration, and the number is not a guess. The Go hub does not
-      # bind its socket until wrapper startup has finished, and that startup polls the
-      # wrapper for up to
-      # startup_timeout = 60 s. The launcher itself takes 12-19 s to serve, so on
-      # a host with no Apple account the port is not open for roughly the full 60 s: the
-      # wrapper comes up, answers /status with regions: [], and the gate correctly refuses to
-      # call that ready. start_period has to cover that, or a correct boot is reported
-      # unhealthy and `restart: unless-stopped` turns a 60 s startup into a crash loop.
-      start_period: 120s
+      start_period: 60s
       interval: 15s
       timeout: 5s
       retries: 5
 
-    # 330 s, and the arithmetic is the scheduler's: DRAIN_TIMEOUT_SECONDS = 300 for a rip that is
-    # in flight, plus the supervisor's own STOP_TIMEOUT = 15 for the launcher's SIGTERM.
-    # Docker's default grace is 10 s, which would SIGKILL a real download ten seconds in --
-    # and a SIGKILLed job leaves a row in `running` that nothing reaps, because `claim_next`
-    # only ever claims `queued` rows. Grace costs nothing when nothing is running (shutdown
-    # is a second or two) and 300 s of it when a rip is in flight, which is the right way
-    # round. `docker kill` is still there if you disagree.
+    # The scheduler drains in-flight downloads for up to 300 s before the Go hub
+    # stops its Node children. Docker's default 10 s would SIGKILL real downloads.
     stop_grace_period: 330s
 
     restart: unless-stopped
-
-volumes:
-  # hub.db. See the mount above.
-  hub-data:
-  # The Apple account/token database, inside the launcher's chroot. Deleting this is how you
-  # make the hub ask for the Apple login again; deleting hub-data is how you lose the queue.
-  wrapper-data:

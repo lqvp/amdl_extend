@@ -38,7 +38,7 @@ test("render-song-filename keeps the vendor adapter contract", async () => {
       headers: { authorization: "Bearer secret", "content-type": "application/json" },
       body: JSON.stringify({
         adam_id: "1", title: "A/B", album_name: "album", artist_name: "artist", codec: "alac",
-        language: "ja", url: "https://music.apple.com/jp/song/x/1", storefront: "jp", is_music_video: false,
+        language: "ja", url: "https://music.apple.com/jp/song/x/1", storefront: "jp",
         force: false, track_number: 4,
       }),
     });

@@ -2,10 +2,9 @@
 #
 # **The build definition is compose.yaml and only compose.yaml.** `files: ./compose.yaml`
 # below makes bake translate each service into a bake target named after the service
-# (`amd-hub`), so `build.args` -- AMD_VENDOR_LANGUAGE, AMD_DOWNLOAD_ROOT, NDK_VERSION --
+# (`amd-hub`), so `build.args` -- AMD_VENDOR_LANGUAGE and AMD_DOWNLOAD_ROOT --
 # are read from the same file an operator's `docker compose up --build` reads. Not one of
-# them is restated in this file, and `test_the_ci_build_takes_its_args_from_compose_and_not_
-# from_the_workflow` is what keeps it that way.
+# them is restated in this file.
 #
 # Restating them here would give the build two sources of truth. A compose.yaml edited
 # without a matching edit here would publish an image nobody can reproduce locally, and
@@ -22,7 +21,7 @@ name: build
 
 on:
   pull_request:
-    branches: [master, go-migration] # build to prove it builds; nothing is pushed
+    branches: [master] # build to prove it builds; nothing is pushed
     # Only where a change can move the image. A docs-only or test-only PR builds an
     # image bit-identical to the last one, and skipping that is the whole point.
     # The list is repeated under `push`.
@@ -30,11 +29,6 @@ on:
       - Dockerfile
       - compose.yaml
       - .dockerignore
-      - hub/pyproject.toml
-      - hub/uv.lock
-      - hub/hub/**
-      - hub/vendor_adapter/**
-      - hub/deploy/build_gate.py
       - adapter-ts/**
       - go.mod
       - go.sum
@@ -50,21 +44,13 @@ on:
     # filtered, which is where a docs-only commit would otherwise spend a full build to
     # publish an image with nothing new in it.
     #
-    # The inputs are the COPY/ADD instructions in the Dockerfile plus the build block
-    # in compose.yaml: `VENDOR_URL`, `VENDOR_COMMIT`, `WRAPPER_URL` and `WRAPPER_COMMIT`
-    # are ARGs declared in the Dockerfile itself, so no `.env` file can move them -- and
-    # `.env` is gitignored, so it is never part of a push anyway. `build_gate.py` imports
-    # only the standard library and `hub.*`, which `hub/hub/**` covers; its three
-    # siblings in `hub/deploy/` are not COPYed and are not inputs.
+    # The inputs are the COPY instructions in the Dockerfile plus the build block
+    # in compose.yaml. Upstream amcore-hiro-ts is pinned by Dockerfile ARGs, so no
+    # `.env` file can move it -- and `.env` is gitignored, so it is never part of a push anyway.
     paths:
       - Dockerfile
       - compose.yaml
       - .dockerignore
-      - hub/pyproject.toml
-      - hub/uv.lock
-      - hub/hub/**
-      - hub/vendor_adapter/**
-      - hub/deploy/build_gate.py
       - adapter-ts/**
       - go.mod
       - go.sum
@@ -175,11 +161,10 @@ jobs:
             ${{ steps.tagset.outputs.set }}
             *.cache-from=type=gha
             *.cache-to=type=gha,mode=max
-        # The cache is the difference between a build that starts from a warm image and one
-        # that re-downloads a 691 MB NDK on every run. `mode=max` rather than the default
-        # `min` because the expensive layers here are *intermediate* -- the NDK download
-        # and the wrapper compile are not in the final image's last layers, and `min` would
-        # not export them. The cost is repo cache budget (10 GB, evicted least-recently
+        # The cache keeps dependency and upstream-build layers warm. `mode=max` rather than the default
+        # `min` because the expensive upstream amcore build is intermediate rather than
+        # part of the final image's last layers, and `min` would not export it. The cost
+        # is repo cache budget (10 GB, evicted least-recently
         # used first): `mode=max` on a multi-stage image grows toward that ceiling, so a
         # build that suddenly runs slow is worth checking for cache thrash before anything
         # else.

@@ -219,7 +219,7 @@ func TestMarkTransitionGuardAndFields(t *testing.T) {
 	}
 }
 
-func TestResumeSwitchAndRecover(t *testing.T) {
+func TestResumeAndRecover(t *testing.T) {
 	store := openTestStore(t)
 	waiting := createOne(t, store, "waiting", "alac")
 	running := createOne(t, store, "running", "alac")
@@ -244,16 +244,6 @@ func TestResumeSwitchAndRecover(t *testing.T) {
 	if job.Status != "queued" || job.Error == nil {
 		t.Fatalf("resume cleared error or did not move: %#v", job)
 	}
-	if err := store.SwitchCodec(running, "aac-legacy"); err != nil {
-		t.Fatal(err)
-	}
-	job, err = store.Get(running)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if job.Status != "queued" || job.Codec != "aac-legacy" || job.StartedAt != nil {
-		t.Fatalf("switched job = %#v", job)
-	}
 	other := createOne(t, store, "other", "alac")
 	claimedOther, err := store.ClaimNext(waiting, running)
 	if err != nil {
@@ -263,7 +253,7 @@ func TestResumeSwitchAndRecover(t *testing.T) {
 		t.Fatalf("claimed other = %#v", claimedOther)
 	}
 	recovered, err := store.RecoverInterrupted()
-	if err != nil || recovered != 1 {
+	if err != nil || recovered != 2 {
 		t.Fatalf("recovered = %d, %v", recovered, err)
 	}
 	job, err = store.Get(other)

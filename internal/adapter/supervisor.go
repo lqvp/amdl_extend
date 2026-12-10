@@ -1,6 +1,6 @@
-// Package adapter supervises the thin Python vendor adapter process. The Go
-// hub owns process lifecycle; the adapter owns only upstream AppleMusicDecrypt
-// object access behind its small HTTP boundary.
+// Package adapter supervises the TypeScript vendor adapter process. The Go
+// hub owns process lifecycle; the adapter owns Apple catalog/download access
+// behind its small HTTP boundary.
 package adapter
 
 import (
@@ -62,11 +62,15 @@ type childProcess struct {
 
 func New(options Options) (*Supervisor, error) {
 	if len(options.Command) == 0 {
-		python := os.Getenv("AMD_ADAPTER_PYTHON")
-		if python == "" {
-			python = "/opt/venv/bin/python"
+		node := os.Getenv("AMD_ADAPTER_NODE")
+		if node == "" {
+			node = "/usr/local/bin/node"
 		}
-		options.Command = []string{python, "-m", "vendor_adapter.app"}
+		entry := os.Getenv("AMD_ADAPTER_TS_ENTRY")
+		if entry == "" {
+			entry = "/app/adapter-ts/dist/server.js"
+		}
+		options.Command = []string{node, entry}
 	}
 	if options.SocketPath == "" {
 		options.SocketPath = DefaultSocketPath

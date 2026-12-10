@@ -1,4 +1,4 @@
-// Package vendorclient is the Go hub's structured client for the thin Python
+// Package vendorclient is the Go hub's structured client for the TypeScript
 // vendor adapter. It owns no catalogue policy itself.
 package vendorclient
 
@@ -54,24 +54,23 @@ func (client *Client) WithToken(authToken string) *Client {
 }
 
 type RipRequest struct {
-	AdamID       string `json:"adam_id"`
-	Title        string `json:"title"`
-	AlbumName    string `json:"album_name"`
-	ArtistName   string `json:"artist_name"`
-	Codec        string `json:"codec"`
-	Language     string `json:"language"`
-	URL          string `json:"url"`
-	Storefront   string `json:"storefront"`
-	IsMusicVideo bool   `json:"is_music_video"`
-	DurationMS   *int64 `json:"duration_ms"`
-	Force        bool   `json:"force"`
+	AdamID     string `json:"adam_id"`
+	Title      string `json:"title"`
+	AlbumName  string `json:"album_name"`
+	ArtistName string `json:"artist_name"`
+	Codec      string `json:"codec"`
+	Language   string `json:"language"`
+	URL        string `json:"url"`
+	Storefront string `json:"storefront"`
+	DurationMS *int64 `json:"duration_ms"`
+	Force      bool   `json:"force"`
 }
 
 func RipRequestForLeaf(leaf jobs.Leaf, force bool) RipRequest {
 	return RipRequest{
 		AdamID: leaf.AdamID, Title: leaf.Title, AlbumName: leaf.AlbumName, ArtistName: leaf.ArtistName,
 		Codec: leaf.Codec, Language: leaf.Language, URL: leaf.URL, Storefront: leaf.Storefront,
-		IsMusicVideo: leaf.IsMusicVideo, DurationMS: leaf.DurationMS, Force: force,
+		DurationMS: leaf.DurationMS, Force: force,
 	}
 }
 
@@ -219,14 +218,6 @@ func (client *Client) CancelRip(ctx context.Context, ripID string) error {
 		Finished  bool `json:"finished"`
 	}
 	return client.post(ctx, "/v1/rips/"+ripID+"/cancel", map[string]any{}, &result)
-}
-
-func (client *Client) StreamKind(ctx context.Context, adamID string) (string, error) {
-	var result struct {
-		Kind string `json:"kind"`
-	}
-	err := client.get(ctx, "/v1/stream-kind/"+adamID, &result)
-	return result.Kind, err
 }
 
 func (client *Client) Health(ctx context.Context) (map[string]any, error) {

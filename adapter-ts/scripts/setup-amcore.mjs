@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Fetches and builds the pinned amcore-hiro-ts revision. The upstream npm package is
 // marked private and does not commit dist/, so it cannot be consumed as a normal git
-// dependency; this script is the single pinned acquisition point for the spike.
+// dependency; this script is the single pinned acquisition point.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
