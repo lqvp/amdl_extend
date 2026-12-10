@@ -1,0 +1,20 @@
+diff --git a/src/ampapi/client.ts b/src/ampapi/client.ts
+index a81bbef..b6c5025 100644
+--- a/src/ampapi/client.ts
++++ b/src/ampapi/client.ts
+@@ -532,6 +532,15 @@ export class AmpApiClient {
+         continue;
+       }
+ 
++      // Apple's catalog edge occasionally returns a transient 503 for a GET that
++      // succeeds immediately on retry. Keep the retry inside the existing
++      // single-flight/rate-limited request path instead of failing a whole
++      // artist expansion for one edge response.
++      if (method === "GET" && resp.status >= 500 && resp.status < 600 && attempt < 2) {
++        await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
++        continue;
++      }
++
+       if (resp.status < 200 || resp.status >= 300) {
+         throw new CoreError(
+           resp.status === 401 || resp.status === 403

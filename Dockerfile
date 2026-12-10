@@ -78,6 +78,7 @@ RUN set -eux; \
     test -f /app/adapter-ts/dist/server.js; \
     test -f /app/adapter-ts/vendor/amcore-hiro-ts/dist/index.js; \
     grep -q '(dt:66)' /app/adapter-ts/vendor/amcore-hiro-ts/dist/fairplay/identity.js; \
+    grep -q 'resp.status >= 500' /app/adapter-ts/vendor/amcore-hiro-ts/dist/ampapi/client.js; \
     test -f /app/adapter-ts/vendor/amcore-hiro-ts/LICENSE; \
     /usr/local/bin/node --version
 

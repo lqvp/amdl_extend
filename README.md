@@ -108,9 +108,10 @@ only while building upstream, then reversed so the checkout stays clean.
 
 amcore-hiro-ts is pinned to a full commit SHA in both `Dockerfile` and
 `adapter-ts/scripts/setup-amcore.mjs`. The current pin is `01a3c51171287e4a0486f424f3712f202205bcc0`.
-The build also carries a downstream patch that normalizes Android playback provisioning to
-`dt:66`; unpatched amcore revisions can provision identities Apple rejects with subscription
-playback error 5113.
+The build also carries downstream patches that normalize Android playback provisioning to
+`dt:66` and retry transient GET 5xx catalog responses inside amcore's rate-limited request
+path. Unpatched amcore revisions can provision identities Apple rejects with subscription
+playback error 5113, and one edge 503 can otherwise fail a whole artist expansion.
 
 ## Security and packaging notes
 

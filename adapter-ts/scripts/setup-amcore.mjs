@@ -4,7 +4,7 @@
 // dependency; this script is the single pinned acquisition point.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -36,19 +36,28 @@ function assertClean() {
 }
 
 assertClean();
-const playbackPatch = path.join(root, "patches", "amcore-hiro-ts-dt66.patch");
-run("git", ["apply", playbackPatch], checkout);
+const patchDir = path.join(root, "patches");
+const patches = readdirSync(patchDir).filter((name) => name.endsWith(".patch")).sort();
+for (const name of patches) {
+  run("git", ["apply", path.join(patchDir, name)], checkout);
+}
 try {
   // lockfileVersion 9 is read by pnpm 9; invoking it through corepack pins the
   // package-manager bootstrap instead of depending on whichever pnpm a host has.
   run("corepack", ["pnpm@9.15.9", "install", "--frozen-lockfile", "--ignore-scripts"], checkout);
   run("corepack", ["pnpm@9.15.9", "build"], checkout);
 } finally {
-  run("git", ["apply", "-R", playbackPatch], checkout);
+  for (const name of [...patches].reverse()) {
+    run("git", ["apply", "-R", path.join(patchDir, name)], checkout);
+  }
 }
 assertClean();
 const identityDist = readFileSync(path.join(checkout, "dist", "fairplay", "identity.js"), "utf8");
 if (!identityDist.includes("(dt:66)")) {
   throw new Error("amcore-hiro-ts build did not include the dt:66 playback patch");
+}
+const ampApiDist = readFileSync(path.join(checkout, "dist", "ampapi", "client.js"), "utf8");
+if (!ampApiDist.includes("resp.status >= 500")) {
+  throw new Error("amcore-hiro-ts build did not include the transient GET retry patch");
 }
 console.log(`amcore-hiro-ts ${AMCORE_TS_COMMIT} built at ${checkout}`);

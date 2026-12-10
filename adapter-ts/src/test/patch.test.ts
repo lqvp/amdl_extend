@@ -13,3 +13,11 @@ test("amcore runtime build includes the downstream dt:66 playback correction", (
   );
   assert.match(identity, /\(dt:66\)/u);
 });
+
+test("amcore runtime build retries transient GET 5xx responses", () => {
+  const client = fs.readFileSync(
+    path.join(adapterRoot, "vendor", "amcore-hiro-ts", "dist", "ampapi", "client.js"),
+    "utf8",
+  );
+  assert.match(client, /resp\.status >= 500/u);
+});
