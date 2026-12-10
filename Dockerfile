@@ -525,6 +525,7 @@ ENV AMD_ADAPTER_SOCKET=/data/adapter.sock
 ENV AMD_ADAPTER_MODE=python
 ENV AMD_ADAPTER_NODE=/usr/local/bin/node
 ENV AMD_ADAPTER_TS_ENTRY=/app/adapter-ts/dist/server.js
+ENV AMD_TS_LANGUAGE=${AMD_VENDOR_LANGUAGE}
 
 EXPOSE 8080
 
