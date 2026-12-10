@@ -1,5 +1,7 @@
 # 上流ピンの根拠
 
+> Superseded historical audit: the amcore-hiro-ts migration removed the build-time `AppleMusicDecrypt` and `wrapper` clones entirely. This document is retained only as migration history and is not the current deployment contract.
+
 このリポジトリは上流の2つのツリーをビルド時に clone する。どちらも `Dockerfile` の `ARG` が唯一の
 ピンで、サブモジュールではない。この文書は、ピンがなぜ今の値なのかと、次に動かしてよい条件を
 記録する。最終監査は 2026-11-27。両ピンともその日は動かしていない。

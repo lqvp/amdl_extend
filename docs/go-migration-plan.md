@@ -1,7 +1,9 @@
 # amdl_extend hub Go移植計画書 v1
 
-Status: review draft  
+Status: superseded historical design note  
 Date: 2026-12-05
+
+> Superseded by the amcore-hiro-ts migration: the current deployment removes the Python vendor adapter, `AppleMusicDecrypt`, `wrapper` and the Android rootfs entirely. This document is retained only as migration history and is not the current deployment contract.
 
 ## 0. scope
 
