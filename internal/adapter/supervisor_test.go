@@ -16,7 +16,7 @@ func writeFakeAdapter(t *testing.T) string {
 	path := filepath.Join(t.TempDir(), "fake_adapter.js")
 	script := `const net = require('node:net');
 function response(status, body) {
-  return 'HTTP/1.1 ' + status + '\r\ncontent-type: application/json\r\ncontent-length: ' + Buffer.byteLength(body) + '\r\n\r\n' + body;
+  return 'HTTP/1.1 ' + status + '\r\ncontent-type: application/json\r\ncontent-length: ' + Buffer.byteLength(body) + '\r\nconnection: close\r\n\r\n' + body;
 }
 console.log('token in child output: ' + (process.env.AMD_ADAPTER_TOKEN || ''));
 const server = net.createServer((socket) => {
