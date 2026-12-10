@@ -166,7 +166,10 @@ This is a spike, not feature parity:
 - Downloads are assembled in memory before the adapter writes them. Music videos can therefore
   use much more memory than the Python path.
 - Account state is stored under `/data/wrapper` in the hub-data volume rather than the old
-  wrapper token database. The two login states are independent.
+  wrapper token database. The two login states are independent. The build applies a small
+  downstream patch so provisioning uses Apple's accepted Android Music `dt:66` device token;
+  accounts created by an earlier unpatched spike must be logged in again once so that state
+  can be replaced.
 
 License note: amcore-hiro-ts is AGPL-3.0. The image copies its compiled `dist` and license,
 but this repository currently declares no license, so redistributing that image needs an

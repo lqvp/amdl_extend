@@ -4,7 +4,7 @@
 // dependency; this script is the single pinned acquisition point for the spike.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -28,12 +28,27 @@ const actual = execFileSync("git", ["rev-parse", "HEAD"], { cwd: checkout, encod
 if (actual !== AMCORE_TS_COMMIT) {
   throw new Error(`amcore-hiro-ts checkout is ${actual}, expected ${AMCORE_TS_COMMIT}`);
 }
-const dirty = execFileSync("git", ["status", "--porcelain"], { cwd: checkout, encoding: "utf8" }).trim();
-if (dirty) {
-  throw new Error(`amcore-hiro-ts checkout has local modifications; remove adapter-ts/vendor and rebuild`);
+function assertClean() {
+  const dirty = execFileSync("git", ["status", "--porcelain"], { cwd: checkout, encoding: "utf8" }).trim();
+  if (dirty) {
+    throw new Error(`amcore-hiro-ts checkout has local modifications; remove adapter-ts/vendor and rebuild`);
+  }
 }
-// lockfileVersion 9 is read by pnpm 9; invoking it through corepack pins the
-// package-manager bootstrap instead of depending on whichever pnpm a host has.
-run("corepack", ["pnpm@9.15.9", "install", "--frozen-lockfile", "--ignore-scripts"], checkout);
-run("corepack", ["pnpm@9.15.9", "build"], checkout);
+
+assertClean();
+const playbackPatch = path.join(root, "patches", "amcore-hiro-ts-dt66.patch");
+run("git", ["apply", playbackPatch], checkout);
+try {
+  // lockfileVersion 9 is read by pnpm 9; invoking it through corepack pins the
+  // package-manager bootstrap instead of depending on whichever pnpm a host has.
+  run("corepack", ["pnpm@9.15.9", "install", "--frozen-lockfile", "--ignore-scripts"], checkout);
+  run("corepack", ["pnpm@9.15.9", "build"], checkout);
+} finally {
+  run("git", ["apply", "-R", playbackPatch], checkout);
+}
+assertClean();
+const identityDist = readFileSync(path.join(checkout, "dist", "fairplay", "identity.js"), "utf8");
+if (!identityDist.includes("(dt:66)")) {
+  throw new Error("amcore-hiro-ts build did not include the dt:66 playback patch");
+}
 console.log(`amcore-hiro-ts ${AMCORE_TS_COMMIT} built at ${checkout}`);

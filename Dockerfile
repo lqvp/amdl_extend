@@ -274,6 +274,7 @@ ENV AMCORE_TS_URL=${AMCORE_TS_URL} \
 WORKDIR /src/adapter
 COPY adapter-ts/package.json adapter-ts/package-lock.json adapter-ts/tsconfig.json ./
 COPY adapter-ts/scripts ./scripts
+COPY adapter-ts/patches ./patches
 COPY adapter-ts/src ./src
 RUN set -eux; \
     npm ci --ignore-scripts; \
@@ -453,6 +454,7 @@ RUN set -eu; \
     chmod 0755 /app/adapter-ts/dist/wrapper.js; \
     /usr/local/bin/node --version; \
     test -f /app/adapter-ts/vendor/amcore-hiro-ts/dist/index.js; \
+    grep -q '(dt:66)' /app/adapter-ts/vendor/amcore-hiro-ts/dist/fairplay/identity.js; \
     test -f /app/adapter-ts/vendor/amcore-hiro-ts/LICENSE
 
 # PYTHONPATH is /app/hub -- the directory that CONTAINS the package.

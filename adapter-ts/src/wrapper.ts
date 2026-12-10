@@ -78,6 +78,19 @@ async function waitFor2FACode(filePath: string, timeoutMs = 58_000): Promise<str
   throw new Error("timed out waiting for the 2FA code file");
 }
 
+async function discardLegacyPlaybackAccount(manager: Manager, username: string): Promise<void> {
+  const wanted = username.trim().toLowerCase();
+  for (const summary of manager.listAccounts()) {
+    if (summary.username?.trim().toLowerCase() !== wanted) continue;
+    const exported = manager.exportAccount(summary.id);
+    const userAgent = exported.device.user_agent || exported.session.userAgent || "";
+    if (userAgent && !userAgent.includes("(dt:66)")) {
+      await manager.removeAccount(summary.id);
+      console.log("removed incompatible pre-dt66 amcore account state; provisioning a fresh device identity");
+    }
+  }
+}
+
 async function login(args: string[], baseDir: string): Promise<void> {
   const credentials = option(args, "--login");
   const separator = credentials.indexOf(":");
@@ -85,6 +98,7 @@ async function login(args: string[], baseDir: string): Promise<void> {
   const username = credentials.slice(0, separator);
   const password = credentials.slice(separator + 1);
   const manager = await openManager(baseDir);
+  await discardLegacyPlaybackAccount(manager, username);
   const codePath = twoFAPath(process.argv[1] ?? "", baseDir);
   await fsp.mkdir(path.dirname(codePath), { recursive: true });
   let prompted = false;

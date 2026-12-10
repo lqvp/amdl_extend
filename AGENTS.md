@@ -169,7 +169,9 @@ cd hub && uv run pytest -v                   # adapter seam + deployment contrac
 - The amcore-ts adapter has its own CI job: `cd adapter-ts && npm ci --ignore-scripts &&
   npm run setup:amcore && npm run build && npm test`. `setup:amcore` clones the pinned
   upstream commit into the ignored `adapter-ts/vendor/` tree; do not commit that tree or
-  edit it as a way to change upstream.
+  edit it as a way to change upstream. Downstream corrections belong in
+  `adapter-ts/patches/`, which `setup:amcore` applies only for the upstream build and then
+  reverses so the pinned checkout remains clean.
 
 ### Key invariants
 
