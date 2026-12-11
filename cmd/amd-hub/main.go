@@ -246,6 +246,9 @@ func run() int {
 		Addr: net.JoinHostPort(settings.Bind, strconv.Itoa(settings.Port)),
 		Handler: web.New(settings, sessions, store, web.Dependencies{
 			Catalog: adapterClient, DefaultLanguage: defaultLanguage,
+			PrescanDuplicate: func(ctx context.Context, leaf jobs.Leaf) (string, bool) {
+				return prescanDuplicate(ctx, schedulerScanCache, adapterClient, leaf, settings.DedupArtistScope)
+			},
 			RememberLeaves: jobScheduler.RememberLeaves, SetPaused: jobScheduler.SetPaused, PublishJob: publishJob,
 			Events: broker, RecentLog: recentLog,
 			LibraryCurrent: uiScanCache.Current, LibraryRefresh: uiScanCache.Refresh, LibrarySnapshot: uiScanCache.Snapshot,
@@ -314,6 +317,10 @@ func checkDuplicate(ctx context.Context, scanCache *library.ScanCache, client *v
 	if err != nil {
 		return "", false, err
 	}
+	return matchDuplicate(ctx, scan, client, leaf, artistScope)
+}
+
+func matchDuplicate(ctx context.Context, scan *library.LibraryScan, client *vendorclient.Client, leaf jobs.Leaf, artistScope string) (string, bool, error) {
 	rendered, err := client.RenderSongFilename(ctx, vendorclient.RipRequestForLeaf(leaf, false), 1)
 	if err != nil {
 		return "", false, fmt.Errorf("vendor adapter could not render the output filename: %w", err)
@@ -323,4 +330,21 @@ func checkDuplicate(ctx context.Context, scanCache *library.ScanCache, client *v
 		return "", false, err
 	}
 	return "duplicate:" + strings.Join(hit.Resolved, "|"), true, nil
+}
+
+// prescanDuplicate is the enqueue-time duplicate check. It reads the scan
+// snapshot rather than Current so a cold cache never puts the 153 s library
+// walk on the enqueue path; rows the snapshot cannot judge are created
+// queued and the execution-time check stays the authority for them. Errors
+// answer "not a duplicate" for the same reason.
+func prescanDuplicate(ctx context.Context, scanCache *library.ScanCache, client *vendorclient.Client, leaf jobs.Leaf, artistScope string) (string, bool) {
+	scan := scanCache.Snapshot()
+	if scan == nil {
+		return "", false
+	}
+	reason, duplicate, err := matchDuplicate(ctx, scan, client, leaf, artistScope)
+	if err != nil {
+		return "", false
+	}
+	return reason, duplicate
 }

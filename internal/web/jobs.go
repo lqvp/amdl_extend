@@ -517,6 +517,7 @@ type createJobsBody struct {
 
 type enqueueOutcome struct {
 	created      []int64
+	skipped      []int64
 	deduplicated []int64
 	rejected     []string
 	problems     []map[string]any
@@ -632,7 +633,36 @@ func (server *Server) createJobs(writer http.ResponseWriter, request *http.Reque
 				outcomes[index].problems = []map[string]any{{"url": original, "detail": "that URL named no tracks -- an empty album, playlist or artist, which is an answer rather than a failure."}}
 				return
 			}
-			result, err := server.jobs.CreateBatch(cleaned, parentTypeFor(cleaned, len(leaves)), leaves, body.Force)
+			parentType := parentTypeFor(cleaned, len(leaves))
+			duplicates := []jobs.Leaf{}
+			reasons := map[string]string{}
+			if !body.Force && server.deps.PrescanDuplicate != nil {
+				kept := make([]jobs.Leaf, 0, len(leaves))
+				for _, leaf := range leaves {
+					reason, duplicate := server.deps.PrescanDuplicate(request.Context(), leaf)
+					if duplicate {
+						duplicates = append(duplicates, leaf)
+						reasons[leaf.AdamID+":"+leaf.Codec] = reason
+						continue
+					}
+					kept = append(kept, leaf)
+				}
+				leaves = kept
+			}
+			if len(duplicates) > 0 {
+				skippedIDs, skipErr := server.jobs.CreateSkippedBatch(cleaned, parentType, duplicates, func(leaf jobs.Leaf) string {
+					return reasons[leaf.AdamID+":"+leaf.Codec]
+				})
+				if skipErr != nil {
+					outcomes[index].problems = append(outcomes[index].problems, map[string]any{"url": original, "detail": problemDetail(skipErr)})
+				} else {
+					outcomes[index].skipped = append(outcomes[index].skipped, skippedIDs...)
+				}
+			}
+			if len(leaves) == 0 {
+				return
+			}
+			result, err := server.jobs.CreateBatch(cleaned, parentType, leaves, body.Force)
 			if err != nil {
 				var refused *jobs.BatchRefused
 				if errors.As(err, &refused) {
@@ -657,19 +687,21 @@ func (server *Server) createJobs(writer http.ResponseWriter, request *http.Reque
 	wg.Wait()
 
 	created := []int64{}
+	skipped := []int64{}
 	deduplicated := []int64{}
 	rejected := []string{}
 	problems := []map[string]any{}
 	for _, outcome := range outcomes {
 		created = append(created, outcome.created...)
+		skipped = append(skipped, outcome.skipped...)
 		deduplicated = append(deduplicated, outcome.deduplicated...)
 		rejected = append(rejected, outcome.rejected...)
 		problems = append(problems, outcome.problems...)
 	}
-	answer := map[string]any{"created": created, "skipped": []int64{}, "deduplicated": deduplicated, "rejected": rejected}
+	answer := map[string]any{"created": created, "skipped": skipped, "deduplicated": deduplicated, "rejected": rejected}
 	if len(problems) > 0 {
 		answer["problems"] = problems
-		if len(created) == 0 && len(deduplicated) == 0 {
+		if len(created) == 0 && len(skipped) == 0 && len(deduplicated) == 0 {
 			answer["detail"] = problems[0]["detail"]
 			answer["url"] = problems[0]["url"]
 			writeJSON(writer, 400, answer)

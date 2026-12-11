@@ -220,3 +220,55 @@ func TestCreateJobsDeduplicatesAndValidatesInput(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateJobsPrescanSkipsLibraryDuplicates(t *testing.T) {
+	server, store, cookie := newCreateServer(t)
+	server.deps.PrescanDuplicate = func(ctx context.Context, leaf jobs.Leaf) (string, bool) {
+		return "duplicate:/library/album/song.m4a", true
+	}
+	response := postJobs(t, server, cookie, `{"urls":["https://music.apple.com/jp/song/song/123"],"codec":"alac"}`)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body["created"].([]any)) != 0 || len(body["skipped"].([]any)) != 1 {
+		t.Fatalf("body=%#v", body)
+	}
+	job, err := store.Get(int64(body["skipped"].([]any)[0].(float64)))
+	if err != nil || job == nil {
+		t.Fatalf("job=%v err=%v", job, err)
+	}
+	if job.Status != "skipped" || job.SkipReason == nil || *job.SkipReason != "duplicate:/library/album/song.m4a" {
+		t.Fatalf("job=%#v", job)
+	}
+	if job.FinishedAt == nil {
+		t.Fatalf("skipped row has no finished_at: %#v", job)
+	}
+}
+
+func TestCreateJobsPrescanForceBypassesAndErrorCreatesQueued(t *testing.T) {
+	server, store, cookie := newCreateServer(t)
+	calls := 0
+	server.deps.PrescanDuplicate = func(ctx context.Context, leaf jobs.Leaf) (string, bool) {
+		calls++
+		return "", false
+	}
+	response := postJobs(t, server, cookie, `{"urls":["https://music.apple.com/jp/song/song/123"],"codec":"alac","force":true}`)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	if calls != 0 {
+		t.Fatalf("force still prescanned %d times", calls)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	job, err := store.Get(int64(body["created"].([]any)[0].(float64)))
+	if err != nil || job == nil || job.Status != "queued" {
+		t.Fatalf("job=%#v err=%v", job, err)
+	}
+}
