@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -433,5 +434,68 @@ func TestAnnounceIfIdleInvokesQueueIdleHook(t *testing.T) {
 	}
 	if !called {
 		t.Fatal("idle queue did not invoke the pass boundary hook")
+	}
+}
+
+func TestSweepRowSkipsLibraryDuplicateWithoutWorker(t *testing.T) {
+	ripper := &fakeRipper{}
+	scheduler, store, jobID := legacyFixture(t, wrappers.Readiness{Kind: "serving"}, ripper, "artist")
+	scheduler.sweepDuplicate = func(_ context.Context, leaf jobs.Leaf) (string, bool) {
+		return "duplicate:/library/album/title.m4a", true
+	}
+	failures := &sync.Map{}
+	job, _ := store.Get(jobID)
+	scheduler.sweepRow(context.Background(), *job, failures)
+	restored, _ := store.Get(jobID)
+	if restored.Status != "skipped" {
+		t.Fatalf("job=%#v", restored)
+	}
+	if restored.SkipReason == nil || *restored.SkipReason != "duplicate:/library/album/title.m4a" {
+		t.Fatalf("job=%#v", restored)
+	}
+	if len(ripper.started) != 0 {
+		t.Fatalf("a worker was spent on a swept row: %#v", ripper.started)
+	}
+}
+
+func TestSweepRowPersistsLeafForNonDuplicate(t *testing.T) {
+	ripper := &fakeRipper{}
+	scheduler, store, jobID := legacyFixture(t, wrappers.Readiness{Kind: "serving"}, ripper, "artist")
+	scheduler.sweepDuplicate = func(_ context.Context, leaf jobs.Leaf) (string, bool) {
+		return "", false
+	}
+	failures := &sync.Map{}
+	job, _ := store.Get(jobID)
+	scheduler.sweepRow(context.Background(), *job, failures)
+	restored, _ := store.Get(jobID)
+	if restored.Status != "queued" {
+		t.Fatalf("job=%#v", restored)
+	}
+	if restored.AlbumName == nil || *restored.AlbumName != "album" {
+		t.Fatalf("leaf metadata was not persisted: %#v", restored)
+	}
+	if _, ok := restored.PersistedLeaf(); !ok {
+		t.Fatalf("row still has no persisted leaf: %#v", restored)
+	}
+}
+
+func TestSweepRowLeavesFailedLookupQueued(t *testing.T) {
+	ripper := &fakeRipper{}
+	scheduler, store, jobID := legacyFixture(t, wrappers.Readiness{Kind: "serving"}, ripper, "artist")
+	scheduler.expand = func(_ context.Context, parentURL, codec, language string) ([]jobs.Leaf, error) {
+		return nil, fmt.Errorf("catalogue is down")
+	}
+	scheduler.sweepDuplicate = func(_ context.Context, leaf jobs.Leaf) (string, bool) {
+		return "duplicate:x", true
+	}
+	failures := &sync.Map{}
+	job, _ := store.Get(jobID)
+	scheduler.sweepRow(context.Background(), *job, failures)
+	restored, _ := store.Get(jobID)
+	if restored.Status != "queued" {
+		t.Fatalf("job=%#v", restored)
+	}
+	if _, failed := failures.Load(jobID); !failed {
+		t.Fatal("failure was not recorded for retry suppression")
 	}
 }

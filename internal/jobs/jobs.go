@@ -663,6 +663,37 @@ func (store *Store) Requeue(statuses []string, parentURL *string) (RequeueResult
 	return result, nil
 }
 
+// QueuedWithoutMetadata returns up to limit queued rows that carry no leaf
+// metadata yet, in claim order after the cursor. The queue sweeper walks it:
+// those are the rows whose duplicate check cannot run locally, because the
+// matcher needs the album and artist names a pre-persistence row never stored.
+func (store *Store) QueuedWithoutMetadata(afterID int64, limit int) ([]Job, error) {
+	rows, err := store.db.Query("SELECT "+jobColumns+" FROM job WHERE status = 'queued' AND album_name IS NULL AND id > ? ORDER BY id LIMIT ?", afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanJobs(rows)
+}
+
+// SkipIfQueued atomically moves one queued row into the terminal skipped
+// state. The sweep races worker claims, so the transition must only happen
+// while the row is still queued; a row a worker already took is left alone.
+func (store *Store) SkipIfQueued(jobID int64, reason string) (bool, error) {
+	result, err := store.db.Exec(
+		"UPDATE job SET status = 'skipped', skip_reason = ?, finished_at = ? WHERE id = ? AND status = 'queued'",
+		reason, now(), jobID,
+	)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
+}
+
 func (store *Store) Get(jobID int64) (*Job, error) {
 	rows, err := store.db.Query("SELECT "+jobColumns+" FROM job WHERE id = ?", jobID)
 	if err != nil {

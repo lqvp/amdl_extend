@@ -204,6 +204,9 @@ func run() int {
 			return resolver.Expand(ctx, parentURL, codec, language, adapterClient)
 		},
 		Readiness: readinessProbe, Duplicate: duplicateCheck,
+		SweepDuplicate: func(ctx context.Context, leaf jobs.Leaf) (string, bool) {
+			return prescanDuplicate(ctx, schedulerScanCache, adapterClient, leaf, settings.DedupArtistScope)
+		},
 		Concurrency:     settings.RipConcurrency,
 		NotificationURL: settings.NotifyWebhookURL,
 		Hooks: scheduler.Hooks{
