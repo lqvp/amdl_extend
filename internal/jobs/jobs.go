@@ -55,7 +55,7 @@ const statusIndexSQL = "CREATE INDEX IF NOT EXISTS job_status ON job(status, id)
 
 const urlAdamIndexSQL = "CREATE INDEX IF NOT EXISTS job_url_adam ON job(url, adam_id)"
 
-const jobColumns = "id, url, url_type, adam_id, title, codec, language, force, status, skip_reason, parent_id, progress, bytes_done, bytes_total, duration_ms, error, created_at, started_at, finished_at"
+const jobColumns = "id, url, url_type, adam_id, title, codec, language, force, status, skip_reason, parent_id, progress, bytes_done, bytes_total, duration_ms, error, created_at, started_at, finished_at, album_name, artist_name, leaf_url, storefront"
 
 type StoreError struct{ message string }
 
@@ -119,6 +119,38 @@ type Job struct {
 	CreatedAt  string
 	StartedAt  *string
 	FinishedAt *string
+	AlbumName  *string
+	ArtistName *string
+	LeafURL    *string
+	Storefront *string
+}
+
+// PersistedLeaf reconstructs the expansion leaf captured when the job was
+// created. Rows from before leaf persistence have no album/artist metadata
+// and still need a parent re-expansion.
+func (job *Job) PersistedLeaf() (*Leaf, bool) {
+	if job.AdamID == nil || job.Title == nil || job.AlbumName == nil || job.ArtistName == nil {
+		return nil, false
+	}
+	if *job.AdamID == "" || *job.AlbumName == "" || *job.ArtistName == "" {
+		return nil, false
+	}
+	leaf := &Leaf{
+		AdamID:     *job.AdamID,
+		Title:      *job.Title,
+		AlbumName:  *job.AlbumName,
+		ArtistName: *job.ArtistName,
+		Codec:      job.Codec,
+		Language:   job.Language,
+		DurationMS: job.DurationMS,
+	}
+	if job.LeafURL != nil {
+		leaf.URL = *job.LeafURL
+	}
+	if job.Storefront != nil {
+		leaf.Storefront = *job.Storefront
+	}
+	return leaf, true
 }
 
 func (job *Job) EstimatedBytes() *int64 {
@@ -186,9 +218,17 @@ func Open(path string) (*Store, error) {
 			return nil, storeOpenError(path, err)
 		}
 	}
-	if err := store.ensureColumn("duration_ms", "INTEGER"); err != nil {
-		_ = db.Close()
-		return nil, storeOpenError(path, err)
+	for name, declaration := range map[string]string{
+		"duration_ms": "INTEGER",
+		"album_name":  "TEXT",
+		"artist_name": "TEXT",
+		"leaf_url":    "TEXT",
+		"storefront":  "TEXT",
+	} {
+		if err := store.ensureColumn(name, declaration); err != nil {
+			_ = db.Close()
+			return nil, storeOpenError(path, err)
+		}
 	}
 	return store, nil
 }
@@ -290,8 +330,9 @@ func (store *Store) CreateBatch(parentURL, parentType string, leaves []Leaf, for
 		}
 		insert := func() (int64, error) {
 			inserted, err := store.db.Exec(
-				"INSERT INTO job (url, url_type, adam_id, title, codec, language, duration_ms, force, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
+				"INSERT INTO job (url, url_type, adam_id, title, codec, language, duration_ms, force, status, created_at, album_name, artist_name, leaf_url, storefront) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
 				parentURL, parentType, leaf.AdamID, leaf.Title, leaf.Codec, leaf.Language, nullableInt64(leaf.DurationMS), forceInt, stamp,
+				leaf.AlbumName, leaf.ArtistName, leaf.URL, leaf.Storefront,
 			)
 			if err != nil {
 				return 0, err
@@ -861,6 +902,56 @@ func (store *Store) SetDurations(parentURL string, durations map[string]int64) (
 	return updated, nil
 }
 
+// StripLeafMetadata clears the persisted leaf columns of one row. It exists
+// so tests can build rows shaped like the ones written before leaf
+// persistence existed; production code never needs it.
+func (store *Store) StripLeafMetadata(jobID int64) error {
+	_, err := store.db.Exec("UPDATE job SET album_name = NULL, artist_name = NULL, leaf_url = NULL, storefront = NULL WHERE id = ?", jobID)
+	return err
+}
+
+// BackfillLeafMetadata writes expansion leaf metadata into rows that predate
+// leaf persistence, keyed by parent URL and adam_id. Once a row carries its
+// leaf it never needs a parent re-expansion again, so this runs only where
+// album_name is still missing.
+func (store *Store) BackfillLeafMetadata(parentURL string, leaves []Leaf) (int64, error) {
+	var pending int64
+	if err := store.db.QueryRow("SELECT COUNT(*) FROM job WHERE url = ? AND album_name IS NULL", parentURL).Scan(&pending); err != nil {
+		return 0, err
+	}
+	if pending == 0 {
+		return 0, nil
+	}
+	tx, err := store.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	var updated int64
+	for _, leaf := range leaves {
+		if leaf.AdamID == "" {
+			continue
+		}
+		result, err := tx.Exec(
+			"UPDATE job SET album_name = ?, artist_name = ?, leaf_url = ?, storefront = ? WHERE url = ? AND adam_id = ? AND codec = ? AND album_name IS NULL",
+			leaf.AlbumName, leaf.ArtistName, leaf.URL, leaf.Storefront, parentURL, leaf.AdamID, leaf.Codec,
+		)
+		if err != nil {
+			_ = tx.Rollback()
+			return 0, err
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			_ = tx.Rollback()
+			return 0, err
+		}
+		updated += count
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return updated, nil
+}
+
 func (store *Store) ExportRows(kind string) ([]Job, error) {
 	statuses := TerminalStatuses
 	order := "DESC"
@@ -918,10 +1009,12 @@ func scanJobs(rows *sql.Rows) ([]Job, error) {
 		var language sql.NullString
 		var progress sql.NullFloat64
 		var force int64
+		var albumName, artistName, leafURL, storefront sql.NullString
 		err := rows.Scan(
 			&job.ID, &job.ParentURL, &job.ParentType, &adamID, &title, &job.Codec, &language,
 			&force, &job.Status, &skipReason, &parentID, &progress, &bytesDone, &bytesTotal,
 			&durationMS, &errorText, &job.CreatedAt, &startedAt, &finishedAt,
+			&albumName, &artistName, &leafURL, &storefront,
 		)
 		if err != nil {
 			return nil, err
@@ -939,6 +1032,10 @@ func scanJobs(rows *sql.Rows) ([]Job, error) {
 		job.Error = stringPtr(errorText)
 		job.StartedAt = stringPtr(startedAt)
 		job.FinishedAt = stringPtr(finishedAt)
+		job.AlbumName = stringPtr(albumName)
+		job.ArtistName = stringPtr(artistName)
+		job.LeafURL = stringPtr(leafURL)
+		job.Storefront = stringPtr(storefront)
 		jobs = append(jobs, job)
 	}
 	return jobs, rows.Err()

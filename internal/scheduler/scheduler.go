@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -634,8 +635,20 @@ func (scheduler *Scheduler) leafFor(ctx context.Context, job jobs.Job) (*jobs.Le
 		}
 		return &leaf, nil
 	}
+	if leaf, ok := job.PersistedLeaf(); ok {
+		scheduler.rememberLeaf(job.ID, *leaf)
+		return leaf, nil
+	}
 	if scheduler.expand == nil {
 		return nil, fmt.Errorf("no parent expansion function is configured")
+	}
+	// Artist rows never re-expand: the expansion is only a metadata source
+	// for them (the stale-row protection exists for user-edited playlists),
+	// Apple's artist-albums pagination is lossy at catalogue scale, and a
+	// large artist costs tens of minutes per walk while a song lookup is one
+	// request. Rows that predate leaf persistence go straight to the song.
+	if job.ParentType == "artist" {
+		return scheduler.songLeaf(ctx, job)
 	}
 	key := expansionKey{parentURL: job.ParentURL, codec: job.Codec, language: job.Language}
 	var leaves []jobs.Leaf
@@ -663,6 +676,9 @@ func (scheduler *Scheduler) leafFor(ctx context.Context, job jobs.Job) (*jobs.Le
 		_, _ = scheduler.store.SetDurations(job.ParentURL, durations)
 		scheduler.markDurationsWritten(key)
 	}
+	// Rows created before leaf persistence still need this expansion, so make
+	// it the last one they ever need: write their leaf metadata back now.
+	_, _ = scheduler.store.BackfillLeafMetadata(job.ParentURL, leaves)
 	for _, leaf := range leaves {
 		if leaf.AdamID == adamID(&job) && leaf.Codec == job.Codec {
 			scheduler.rememberLeaf(job.ID, leaf)
@@ -670,6 +686,40 @@ func (scheduler *Scheduler) leafFor(ctx context.Context, job jobs.Job) (*jobs.Le
 		}
 	}
 	return nil, fmt.Errorf("the parent expansion no longer lists this track in codec %s", job.Codec)
+}
+
+// songLeaf fetches track metadata straight from the catalogue for a job whose
+// artist expansion no longer lists it, and persists it so the lookup is once.
+func (scheduler *Scheduler) songLeaf(ctx context.Context, job jobs.Job) (*jobs.Leaf, error) {
+	storefront := storefrontOf(job.ParentURL)
+	adam := adamID(&job)
+	if storefront == "" || adam == "" {
+		return nil, fmt.Errorf("cannot build a song URL from parent %q and adam_id %q", job.ParentURL, adam)
+	}
+	leaves, err := scheduler.expand(ctx, fmt.Sprintf("https://music.apple.com/%s/song/%s", storefront, adam), job.Codec, job.Language)
+	if err != nil {
+		return nil, err
+	}
+	for _, leaf := range leaves {
+		if leaf.AdamID == adam {
+			scheduler.rememberLeaf(job.ID, leaf)
+			_, _ = scheduler.store.BackfillLeafMetadata(job.ParentURL, []jobs.Leaf{leaf})
+			return &leaf, nil
+		}
+	}
+	return nil, fmt.Errorf("the catalogue no longer lists song %s in storefront %s", adam, storefront)
+}
+
+func storefrontOf(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Hostname() != "music.apple.com" {
+		return ""
+	}
+	parts := strings.Split(strings.Trim(parsed.EscapedPath(), "/"), "/")
+	if len(parts) == 0 {
+		return ""
+	}
+	return parts[0]
 }
 
 // RememberLeaves holds the exact expansion rows that created jobs. It is what
