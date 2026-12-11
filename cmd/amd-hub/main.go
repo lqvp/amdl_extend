@@ -204,9 +204,7 @@ func run() int {
 			return resolver.Expand(ctx, parentURL, codec, language, adapterClient)
 		},
 		Readiness: readinessProbe, Duplicate: duplicateCheck,
-		SweepDuplicate: func(ctx context.Context, leaf jobs.Leaf) (string, bool) {
-			return prescanDuplicate(ctx, schedulerScanCache, adapterClient, leaf, settings.DedupArtistScope)
-		},
+		Sweeper:         &scanSweepChecker{cache: schedulerScanCache, client: adapterClient, scope: settings.DedupArtistScope},
 		Concurrency:     settings.RipConcurrency,
 		NotificationURL: settings.NotifyWebhookURL,
 		Hooks: scheduler.Hooks{
@@ -333,6 +331,36 @@ func matchDuplicate(ctx context.Context, scan *library.LibraryScan, client *vend
 		return "", false, err
 	}
 	return "duplicate:" + strings.Join(hit.Resolved, "|"), true, nil
+}
+
+// scanSweepChecker is the queue sweeper's SweepChecker backed by the scan
+// cache. The generation token is the scan pointer itself: a refresh installs
+// a new scan object, which is exactly when a row's earlier miss can have
+// become a duplicate.
+type scanSweepChecker struct {
+	cache  *library.ScanCache
+	client *vendorclient.Client
+	scope  string
+}
+
+func (checker *scanSweepChecker) Generation() any {
+	scan := checker.cache.Snapshot()
+	if scan == nil {
+		return nil
+	}
+	return scan
+}
+
+func (checker *scanSweepChecker) Check(ctx context.Context, leaf jobs.Leaf) (string, bool) {
+	scan := checker.cache.Snapshot()
+	if scan == nil {
+		return "", false
+	}
+	reason, duplicate, err := matchDuplicate(ctx, scan, checker.client, leaf, checker.scope)
+	if err != nil {
+		return "", false
+	}
+	return reason, duplicate
 }
 
 // prescanDuplicate is the enqueue-time duplicate check. It reads the scan
