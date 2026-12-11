@@ -639,6 +639,9 @@ func (scheduler *Scheduler) leafFor(ctx context.Context, job jobs.Job) (*jobs.Le
 		scheduler.rememberLeaf(job.ID, *leaf)
 		return leaf, nil
 	}
+	if scheduler.expand == nil {
+		return nil, fmt.Errorf("no parent expansion function is configured")
+	}
 	// Artist rows never re-expand: the expansion is only a metadata source
 	// for them (the stale-row protection exists for user-edited playlists),
 	// Apple's artist-albums pagination is lossy at catalogue scale, and a
@@ -646,9 +649,6 @@ func (scheduler *Scheduler) leafFor(ctx context.Context, job jobs.Job) (*jobs.Le
 	// request. Rows that predate leaf persistence go straight to the song.
 	if job.ParentType == "artist" {
 		return scheduler.songLeaf(ctx, job)
-	}
-	if scheduler.expand == nil {
-		return nil, fmt.Errorf("no parent expansion function is configured")
 	}
 	key := expansionKey{parentURL: job.ParentURL, codec: job.Codec, language: job.Language}
 	var leaves []jobs.Leaf
