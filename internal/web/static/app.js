@@ -317,7 +317,7 @@ async function submitJobs(event) {
 
   const settings = {codec: state.addForm.codec, language: state.addForm.language, force: state.addForm.force};
   const batches = splitJobBatches(urls, settings);
-  const totals = {created: 0, deduplicated: 0, rejected: 0, problems: 0};
+  const totals = {created: 0, skipped: 0, deduplicated: 0, rejected: 0, problems: 0};
   const problemURLs = new Set();
   const problemDetails = [];
   state.enqueueingJobs = true;
@@ -329,6 +329,7 @@ async function submitJobs(event) {
       updateEnqueueMessage(`queueing batch ${index + 1}/${batches.length} (${batch.length} URLs)…`);
       const result = await postJobsBatch(batch, settings);
       totals.created += result.created?.length || 0;
+      totals.skipped += result.skipped?.length || 0;
       totals.deduplicated += result.deduplicated?.length || 0;
       totals.rejected += result.rejected?.length || 0;
       const problems = result.problems || [];
@@ -340,9 +341,9 @@ async function submitJobs(event) {
     }
     state.addForm.urls = problemURLs.size ? [...problemURLs].join('\n') : '';
     const problemSummary = totals.problems ? `; ${totals.problems} problem URL(s) kept below${problemDetails.length ? `; first problem: ${problemDetails[0]}` : ''}` : '';
-    updateEnqueueMessage(`created ${totals.created}, deduplicated ${totals.deduplicated}, rejected ${totals.rejected}${problemSummary}`);
+    updateEnqueueMessage(`created ${totals.created}, skipped ${totals.skipped} already in library, deduplicated ${totals.deduplicated}, rejected ${totals.rejected}${problemSummary}`);
   } catch (error) {
-    updateEnqueueMessage(`stopped after created ${totals.created}, deduplicated ${totals.deduplicated}, rejected ${totals.rejected}: ${error.message || error}`);
+    updateEnqueueMessage(`stopped after created ${totals.created}, skipped ${totals.skipped}, deduplicated ${totals.deduplicated}, rejected ${totals.rejected}: ${error.message || error}`);
     showError(error);
   } finally {
     state.enqueueingJobs = false;
