@@ -649,6 +649,14 @@ func (scheduler *Scheduler) leafFor(ctx context.Context, job jobs.Job) (*jobs.Le
 		var baselineJobID int64
 		leaves, baselineJobID, err = scheduler.resolveExpansion(ctx, key)
 		if err != nil {
+			// One bad album cancels a whole artist expansion, and a large one
+			// can cost tens of minutes before it fails. The expansion is only
+			// a metadata source for artist rows, so fall back to the song.
+			if job.ParentType == "artist" {
+				if leaf, songErr := scheduler.songLeaf(ctx, job); songErr == nil {
+					return leaf, nil
+				}
+			}
 			return nil, err
 		}
 		// A row created after the cached walk began may belong to a newly edited
