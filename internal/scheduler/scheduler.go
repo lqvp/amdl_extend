@@ -59,10 +59,20 @@ type Options struct {
 	DrainTimeout    time.Duration
 	NotificationURL string
 	Hooks           Hooks
-	// SweepDuplicate is the non-blocking duplicate check the queue sweeper
-	// uses on rows it resolves itself. Nil disables sweeping.
-	SweepDuplicate   func(ctx context.Context, leaf jobs.Leaf) (skipReason string, duplicate bool)
+	// Sweeper is the non-blocking duplicate check the queue sweeper uses on
+	// rows it resolves itself. Nil disables sweeping.
+	Sweeper          SweepChecker
 	SweepConcurrency int
+}
+
+// SweepChecker is the sweeper's view of the library scan. Generation
+// identifies the snapshot the next Check would answer from -- any comparable
+// token, nil while no scan exists. Rows checked against one generation are
+// checked again once it changes, because a growing library can turn a miss
+// into a duplicate.
+type SweepChecker interface {
+	Generation() any
+	Check(ctx context.Context, leaf jobs.Leaf) (skipReason string, duplicate bool)
 }
 
 type Scheduler struct {
@@ -71,7 +81,7 @@ type Scheduler struct {
 	expand           ExpandFunc
 	readiness        ReadinessProbe
 	duplicate        DuplicateCheck
-	sweepDuplicate   func(ctx context.Context, leaf jobs.Leaf) (string, bool)
+	sweeper          SweepChecker
 	sweepConcurrency int
 	concurrency      int
 	drainTimeout     time.Duration
@@ -129,7 +139,7 @@ func New(options Options) *Scheduler {
 	return &Scheduler{
 		store: options.Store, ripper: options.Ripper, expand: options.Expand,
 		readiness: options.Readiness, duplicate: options.Duplicate,
-		sweepDuplicate: options.SweepDuplicate, sweepConcurrency: options.SweepConcurrency,
+		sweeper: options.Sweeper, sweepConcurrency: options.SweepConcurrency,
 		concurrency:  options.Concurrency,
 		drainTimeout: options.DrainTimeout, notificationURL: options.NotificationURL,
 		hooks: options.Hooks, inFlight: map[string]int64{}, declined: map[int64]string{}, progressSeen: map[int64]progressSeen{},
@@ -216,7 +226,7 @@ func (scheduler *Scheduler) Run(ctx context.Context) error {
 		defer control.Done()
 		scheduler.controlLoop(controlCtx)
 	}()
-	if scheduler.sweepDuplicate != nil {
+	if scheduler.sweeper != nil {
 		control.Add(1)
 		go func() {
 			defer control.Done()
@@ -705,20 +715,22 @@ func (scheduler *Scheduler) leafFor(ctx context.Context, job jobs.Job) (*jobs.Le
 	return nil, fmt.Errorf("the parent expansion no longer lists this track in codec %s", job.Codec)
 }
 
-// sweepLoop pre-processes queued rows that carry no leaf metadata: it resolves
-// each row's song once, persists the leaf so the worker never has to look it
-// up again, and moves library duplicates straight to skipped without spending
-// a download worker on them. Rows it cannot resolve stay queued for the
-// execution-time path, which remains the authority.
+// sweepLoop pre-processes queued rows: it resolves the song of each
+// metadata-less row once, persists the leaf so the worker never has to look
+// it up again, and moves library duplicates straight to skipped without
+// spending a download worker on them. Rows checked while no scan exists are
+// not marked as checked, so they are re-checked once the scan lands; rows it
+// cannot resolve stay queued for the execution-time path, which remains the
+// authority.
 func (scheduler *Scheduler) sweepLoop(ctx context.Context) {
 	gate := make(chan struct{}, scheduler.sweepConcurrency)
 	var cursor int64
-	failures := &sync.Map{}
+	state := &sweepState{}
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		rows, err := scheduler.store.QueuedWithoutMetadata(cursor, 100)
+		rows, err := scheduler.store.QueuedAfter(cursor, 100)
 		if err != nil {
 			scheduler.publishLog(fmt.Sprintf("queue sweep could not read the queue: %v", err))
 			if scheduler.sleep(ctx, 30*time.Second) {
@@ -728,14 +740,18 @@ func (scheduler *Scheduler) sweepLoop(ctx context.Context) {
 		}
 		if len(rows) == 0 {
 			if cursor == 0 {
-				// Nothing to sweep at all; the query is cheap, but there is no
-				// reason to poll it tightly either.
+				// Nothing queued at all; there is no reason to poll tightly.
 				if scheduler.sleep(ctx, 30*time.Second) {
 					return
 				}
 				continue
 			}
+			// A pass is done. Rows checked against the current scan generation
+			// are skipped in memory, so repeat passes are cheap; nap anyway.
 			cursor = 0
+			if scheduler.sleep(ctx, 15*time.Second) {
+				return
+			}
 			continue
 		}
 		cursor = rows[len(rows)-1].ID
@@ -747,28 +763,52 @@ func (scheduler *Scheduler) sweepLoop(ctx context.Context) {
 			}
 			go func(job jobs.Job) {
 				defer func() { <-gate }()
-				scheduler.sweepRow(ctx, job, failures)
+				scheduler.sweepRow(ctx, job, state)
 			}(job)
 		}
 	}
 }
 
-func (scheduler *Scheduler) sweepRow(ctx context.Context, job jobs.Job, failures *sync.Map) {
+// sweepState is the sweeper's in-memory bookkeeping: lookup failures
+// suppressed for thirty minutes, and the scan generation each row was last
+// checked against. A restart rebuilding it is harmless -- the cost of a
+// re-check is one local match for rows that already carry their leaf.
+type sweepState struct {
+	failures sync.Map
+	checked  sync.Map
+}
+
+func (scheduler *Scheduler) sweepRow(ctx context.Context, job jobs.Job, state *sweepState) {
 	if job.Force {
 		return
 	}
-	// Rows whose lookup failed recently are left to the execution-time path
-	// rather than retried in a tight loop.
-	if failedAt, failed := failures.Load(job.ID); failed && time.Since(failedAt.(time.Time)) < 30*time.Minute {
-		return
+	generation := scheduler.sweeper.Generation()
+	if generation != nil {
+		if checked, ok := state.checked.Load(job.ID); ok && checked == generation {
+			return
+		}
 	}
-	leaf, err := scheduler.songLeaf(ctx, job)
-	if err != nil {
-		failures.Store(job.ID, time.Now())
-		return
+	var leaf *jobs.Leaf
+	if persisted, ok := job.PersistedLeaf(); ok {
+		leaf = persisted
+	} else {
+		// Rows whose lookup failed recently are left to the execution-time
+		// path rather than retried in a tight loop.
+		if failedAt, failed := state.failures.Load(job.ID); failed && time.Since(failedAt.(time.Time)) < 30*time.Minute {
+			return
+		}
+		resolved, err := scheduler.songLeaf(ctx, job)
+		if err != nil {
+			state.failures.Store(job.ID, time.Now())
+			return
+		}
+		state.failures.Delete(job.ID)
+		leaf = resolved
 	}
-	failures.Delete(job.ID)
-	reason, duplicate := scheduler.sweepDuplicate(ctx, *leaf)
+	reason, duplicate := scheduler.sweeper.Check(ctx, *leaf)
+	if generation != nil {
+		state.checked.Store(job.ID, generation)
+	}
 	if !duplicate {
 		return
 	}

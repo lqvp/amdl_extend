@@ -437,15 +437,24 @@ func TestAnnounceIfIdleInvokesQueueIdleHook(t *testing.T) {
 	}
 }
 
+type fakeSweepChecker struct {
+	reason string
+	dup    bool
+	token  any
+}
+
+func (checker *fakeSweepChecker) Generation() any { return checker.token }
+func (checker *fakeSweepChecker) Check(_ context.Context, _ jobs.Leaf) (string, bool) {
+	return checker.reason, checker.dup
+}
+
 func TestSweepRowSkipsLibraryDuplicateWithoutWorker(t *testing.T) {
 	ripper := &fakeRipper{}
 	scheduler, store, jobID := legacyFixture(t, wrappers.Readiness{Kind: "serving"}, ripper, "artist")
-	scheduler.sweepDuplicate = func(_ context.Context, leaf jobs.Leaf) (string, bool) {
-		return "duplicate:/library/album/title.m4a", true
-	}
-	failures := &sync.Map{}
+	scheduler.sweeper = &fakeSweepChecker{reason: "duplicate:/library/album/title.m4a", dup: true, token: "scan-1"}
+	state := &sweepState{}
 	job, _ := store.Get(jobID)
-	scheduler.sweepRow(context.Background(), *job, failures)
+	scheduler.sweepRow(context.Background(), *job, state)
 	restored, _ := store.Get(jobID)
 	if restored.Status != "skipped" {
 		t.Fatalf("job=%#v", restored)
@@ -461,12 +470,10 @@ func TestSweepRowSkipsLibraryDuplicateWithoutWorker(t *testing.T) {
 func TestSweepRowPersistsLeafForNonDuplicate(t *testing.T) {
 	ripper := &fakeRipper{}
 	scheduler, store, jobID := legacyFixture(t, wrappers.Readiness{Kind: "serving"}, ripper, "artist")
-	scheduler.sweepDuplicate = func(_ context.Context, leaf jobs.Leaf) (string, bool) {
-		return "", false
-	}
-	failures := &sync.Map{}
+	scheduler.sweeper = &fakeSweepChecker{token: "scan-1"}
+	state := &sweepState{}
 	job, _ := store.Get(jobID)
-	scheduler.sweepRow(context.Background(), *job, failures)
+	scheduler.sweepRow(context.Background(), *job, state)
 	restored, _ := store.Get(jobID)
 	if restored.Status != "queued" {
 		t.Fatalf("job=%#v", restored)
@@ -485,17 +492,61 @@ func TestSweepRowLeavesFailedLookupQueued(t *testing.T) {
 	scheduler.expand = func(_ context.Context, parentURL, codec, language string) ([]jobs.Leaf, error) {
 		return nil, fmt.Errorf("catalogue is down")
 	}
-	scheduler.sweepDuplicate = func(_ context.Context, leaf jobs.Leaf) (string, bool) {
-		return "duplicate:x", true
-	}
-	failures := &sync.Map{}
+	scheduler.sweeper = &fakeSweepChecker{reason: "duplicate:x", dup: true, token: "scan-1"}
+	state := &sweepState{}
 	job, _ := store.Get(jobID)
-	scheduler.sweepRow(context.Background(), *job, failures)
+	scheduler.sweepRow(context.Background(), *job, state)
 	restored, _ := store.Get(jobID)
 	if restored.Status != "queued" {
 		t.Fatalf("job=%#v", restored)
 	}
-	if _, failed := failures.Load(jobID); !failed {
+	if _, failed := state.failures.Load(jobID); !failed {
 		t.Fatal("failure was not recorded for retry suppression")
+	}
+}
+
+func TestSweepRowRechecksRowsSweptWhileScanWasCold(t *testing.T) {
+	ripper := &fakeRipper{}
+	scheduler, store, jobID := legacyFixture(t, wrappers.Readiness{Kind: "serving"}, ripper, "artist")
+	checker := &fakeSweepChecker{token: nil}
+	scheduler.sweeper = checker
+	state := &sweepState{}
+	job, _ := store.Get(jobID)
+
+	// No scan yet: the row is resolved and checked but must not count as
+	// checked, or the cold-scan pass would consume its one sweep.
+	scheduler.sweepRow(context.Background(), *job, state)
+	if _, marked := state.checked.Load(jobID); marked {
+		t.Fatal("a row checked without a scan was marked as checked")
+	}
+
+	// The scan lands: the same row is checked again, now against a
+	// generation, and a duplicate verdict skips it.
+	checker.token = "scan-1"
+	checker.reason = "duplicate:/library/album/title.m4a"
+	checker.dup = true
+	scheduler.sweepRow(context.Background(), *job, state)
+	restored, _ := store.Get(jobID)
+	if restored.Status != "skipped" {
+		t.Fatalf("job=%#v", restored)
+	}
+}
+
+func TestSweepRowSkipsRowAlreadyCheckedAgainstSameGeneration(t *testing.T) {
+	ripper := &fakeRipper{}
+	scheduler, store, jobID := legacyFixture(t, wrappers.Readiness{Kind: "serving"}, ripper, "artist")
+	checker := &fakeSweepChecker{token: "scan-1"}
+	scheduler.sweeper = checker
+	state := &sweepState{}
+	state.checked.Store(jobID, "scan-1")
+	job, _ := store.Get(jobID)
+	calls := 0
+	scheduler.expand = func(_ context.Context, parentURL, codec, language string) ([]jobs.Leaf, error) {
+		calls++
+		return nil, fmt.Errorf("must not be called for an already-checked row")
+	}
+	scheduler.sweepRow(context.Background(), *job, state)
+	if calls != 0 {
+		t.Fatal("an already-checked row paid for another resolution")
 	}
 }

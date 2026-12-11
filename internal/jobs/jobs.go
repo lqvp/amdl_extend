@@ -663,6 +663,17 @@ func (store *Store) Requeue(statuses []string, parentURL *string) (RequeueResult
 	return result, nil
 }
 
+// QueuedAfter returns up to limit queued rows in claim order after the
+// cursor. The queue sweeper walks the whole queue with it.
+func (store *Store) QueuedAfter(afterID int64, limit int) ([]Job, error) {
+	rows, err := store.db.Query("SELECT "+jobColumns+" FROM job WHERE status = 'queued' AND id > ? ORDER BY id LIMIT ?", afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanJobs(rows)
+}
+
 // QueuedWithoutMetadata returns up to limit queued rows that carry no leaf
 // metadata yet, in claim order after the cursor. The queue sweeper walks it:
 // those are the rows whose duplicate check cannot run locally, because the
