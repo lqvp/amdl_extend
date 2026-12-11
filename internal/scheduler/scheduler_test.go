@@ -195,9 +195,42 @@ func TestProgressCoalescing(t *testing.T) {
 	}
 }
 
+// legacyFixture creates a row without persisted leaf metadata, matching rows
+// written before leaf persistence existed. Only those rows ever re-expand.
+func legacyFixture(t *testing.T, readiness wrappers.Readiness, ripper *fakeRipper, parentType string) (*Scheduler, *jobs.Store, int64) {
+	t.Helper()
+	store, err := jobs.Open(filepath.Join(t.TempDir(), "jobs.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	parentURL := "https://music.apple.com/jp/album/x/1"
+	if parentType == "artist" {
+		parentURL = "https://music.apple.com/jp/artist/x/1"
+	}
+	leaf := jobs.Leaf{AdamID: "a1", Title: "title", AlbumName: "album", ArtistName: "artist", Codec: "alac", Language: "ja", URL: "https://music.apple.com/jp/album/x/1?i=a1", Storefront: "jp"}
+	result, err := store.CreateBatch(parentURL, parentType, []jobs.Leaf{leaf}, false)
+	if err != nil || len(result.Created) != 1 {
+		t.Fatalf("result=%#v err=%v", result, err)
+	}
+	if err := store.StripLeafMetadata(result.Created[0]); err != nil {
+		t.Fatal(err)
+	}
+	scheduler := New(Options{
+		Store: store, Ripper: ripper, Concurrency: 1,
+		Readiness: func(context.Context) wrappers.Readiness { return readiness },
+		Expand: func(ctx context.Context, parentURL, codec, language string) ([]jobs.Leaf, error) {
+			leaf.Codec = codec
+			leaf.Language = language
+			return []jobs.Leaf{leaf}, nil
+		},
+	})
+	return scheduler, store, result.Created[0]
+}
+
 func TestExpansionFailureIsJobFailure(t *testing.T) {
 	ripper := &fakeRipper{}
-	scheduler, store, jobID := schedulerFixture(t, wrappers.Readiness{Kind: "serving"}, ripper)
+	scheduler, store, jobID := legacyFixture(t, wrappers.Readiness{Kind: "serving"}, ripper, "album")
 	scheduler.expand = func(context.Context, string, string, string) ([]jobs.Leaf, error) {
 		return nil, errors.New("catalogue unavailable")
 	}
@@ -208,6 +241,75 @@ func TestExpansionFailureIsJobFailure(t *testing.T) {
 	job, _ := store.Get(jobID)
 	if job.Status != "failed" || job.Error == nil || !strings.Contains(*job.Error, "catalogue unavailable") {
 		t.Fatalf("job=%#v", job)
+	}
+}
+
+func TestPersistedLeafSkipsExpansion(t *testing.T) {
+	ripper := &fakeRipper{events: []vendorclient.RipEvent{
+		{Type: "terminal", RipID: "rip-1", AdamID: "a1", Status: "done"},
+	}}
+	scheduler, store, jobID := schedulerFixture(t, wrappers.Readiness{Kind: "serving"}, ripper)
+	scheduler.expand = func(context.Context, string, string, string) ([]jobs.Leaf, error) {
+		return nil, errors.New("expansion must not run for a row with a persisted leaf")
+	}
+	if _, err := scheduler.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	job, _ := store.Get(jobID)
+	if job.Status != "done" {
+		t.Fatalf("job=%#v", job)
+	}
+	if len(ripper.started) != 1 || ripper.started[0].AlbumName != "album" || ripper.started[0].ArtistName != "artist" {
+		t.Fatalf("started=%#v", ripper.started)
+	}
+}
+
+func TestArtistFallbackFetchesSongWhenExpansionDropsTrack(t *testing.T) {
+	ripper := &fakeRipper{events: []vendorclient.RipEvent{
+		{Type: "terminal", RipID: "rip-1", AdamID: "a1", Status: "done"},
+	}}
+	scheduler, store, jobID := legacyFixture(t, wrappers.Readiness{Kind: "serving"}, ripper, "artist")
+	songLeaf := jobs.Leaf{AdamID: "a1", Title: "title", AlbumName: "album", ArtistName: "artist", Codec: "alac", Language: "ja", URL: "https://music.apple.com/jp/song/a1", Storefront: "jp"}
+	scheduler.expand = func(_ context.Context, parentURL, codec, language string) ([]jobs.Leaf, error) {
+		if strings.Contains(parentURL, "/song/") {
+			songLeaf.Codec = codec
+			songLeaf.Language = language
+			return []jobs.Leaf{songLeaf}, nil
+		}
+		// The artist expansion legitimately no longer lists the track.
+		return []jobs.Leaf{}, nil
+	}
+	if _, err := scheduler.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	job, _ := store.Get(jobID)
+	if job.Status != "done" {
+		t.Fatalf("job=%#v", job)
+	}
+	if len(ripper.started) != 1 || ripper.started[0].AdamID != "a1" {
+		t.Fatalf("started=%#v", ripper.started)
+	}
+	restored, _ := store.Get(jobID)
+	if restored.AlbumName == nil || *restored.AlbumName != "album" {
+		t.Fatalf("metadata was not persisted by the fallback: %#v", restored)
+	}
+}
+
+func TestPlaylistKeepsStaleProtection(t *testing.T) {
+	ripper := &fakeRipper{}
+	scheduler, store, jobID := legacyFixture(t, wrappers.Readiness{Kind: "serving"}, ripper, "playlist")
+	scheduler.expand = func(context.Context, string, string, string) ([]jobs.Leaf, error) {
+		return []jobs.Leaf{}, nil
+	}
+	if _, err := scheduler.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	job, _ := store.Get(jobID)
+	if job.Status != "failed" || job.Error == nil || !strings.Contains(*job.Error, "no longer lists") {
+		t.Fatalf("job=%#v", job)
+	}
+	if len(ripper.started) != 0 {
+		t.Fatalf("started=%#v", ripper.started)
 	}
 }
 
