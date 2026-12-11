@@ -59,18 +59,24 @@ type Options struct {
 	DrainTimeout    time.Duration
 	NotificationURL string
 	Hooks           Hooks
+	// SweepDuplicate is the non-blocking duplicate check the queue sweeper
+	// uses on rows it resolves itself. Nil disables sweeping.
+	SweepDuplicate   func(ctx context.Context, leaf jobs.Leaf) (skipReason string, duplicate bool)
+	SweepConcurrency int
 }
 
 type Scheduler struct {
-	store           *jobs.Store
-	ripper          Ripper
-	expand          ExpandFunc
-	readiness       ReadinessProbe
-	duplicate       DuplicateCheck
-	concurrency     int
-	drainTimeout    time.Duration
-	notificationURL string
-	hooks           Hooks
+	store            *jobs.Store
+	ripper           Ripper
+	expand           ExpandFunc
+	readiness        ReadinessProbe
+	duplicate        DuplicateCheck
+	sweepDuplicate   func(ctx context.Context, leaf jobs.Leaf) (string, bool)
+	sweepConcurrency int
+	concurrency      int
+	drainTimeout     time.Duration
+	notificationURL  string
+	hooks            Hooks
 
 	mu               sync.Mutex
 	paused           bool
@@ -117,9 +123,13 @@ func New(options Options) *Scheduler {
 	if options.Duplicate == nil {
 		options.Duplicate = func(context.Context, jobs.Leaf) (string, bool, error) { return "", false, nil }
 	}
+	if options.SweepConcurrency < 1 {
+		options.SweepConcurrency = 2
+	}
 	return &Scheduler{
 		store: options.Store, ripper: options.Ripper, expand: options.Expand,
 		readiness: options.Readiness, duplicate: options.Duplicate,
+		sweepDuplicate: options.SweepDuplicate, sweepConcurrency: options.SweepConcurrency,
 		concurrency:  options.Concurrency,
 		drainTimeout: options.DrainTimeout, notificationURL: options.NotificationURL,
 		hooks: options.Hooks, inFlight: map[string]int64{}, declined: map[int64]string{}, progressSeen: map[int64]progressSeen{},
@@ -206,6 +216,13 @@ func (scheduler *Scheduler) Run(ctx context.Context) error {
 		defer control.Done()
 		scheduler.controlLoop(controlCtx)
 	}()
+	if scheduler.sweepDuplicate != nil {
+		control.Add(1)
+		go func() {
+			defer control.Done()
+			scheduler.sweepLoop(controlCtx)
+		}()
+	}
 	workers := make([]chan error, scheduler.concurrency)
 	for index := 0; index < scheduler.concurrency; index++ {
 		workers[index] = make(chan error, 1)
@@ -686,6 +703,80 @@ func (scheduler *Scheduler) leafFor(ctx context.Context, job jobs.Job) (*jobs.Le
 		}
 	}
 	return nil, fmt.Errorf("the parent expansion no longer lists this track in codec %s", job.Codec)
+}
+
+// sweepLoop pre-processes queued rows that carry no leaf metadata: it resolves
+// each row's song once, persists the leaf so the worker never has to look it
+// up again, and moves library duplicates straight to skipped without spending
+// a download worker on them. Rows it cannot resolve stay queued for the
+// execution-time path, which remains the authority.
+func (scheduler *Scheduler) sweepLoop(ctx context.Context) {
+	gate := make(chan struct{}, scheduler.sweepConcurrency)
+	var cursor int64
+	failures := &sync.Map{}
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		rows, err := scheduler.store.QueuedWithoutMetadata(cursor, 100)
+		if err != nil {
+			scheduler.publishLog(fmt.Sprintf("queue sweep could not read the queue: %v", err))
+			if scheduler.sleep(ctx, 30*time.Second) {
+				return
+			}
+			continue
+		}
+		if len(rows) == 0 {
+			if cursor == 0 {
+				// Nothing to sweep at all; the query is cheap, but there is no
+				// reason to poll it tightly either.
+				if scheduler.sleep(ctx, 30*time.Second) {
+					return
+				}
+				continue
+			}
+			cursor = 0
+			continue
+		}
+		cursor = rows[len(rows)-1].ID
+		for _, job := range rows {
+			select {
+			case gate <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			go func(job jobs.Job) {
+				defer func() { <-gate }()
+				scheduler.sweepRow(ctx, job, failures)
+			}(job)
+		}
+	}
+}
+
+func (scheduler *Scheduler) sweepRow(ctx context.Context, job jobs.Job, failures *sync.Map) {
+	if job.Force {
+		return
+	}
+	// Rows whose lookup failed recently are left to the execution-time path
+	// rather than retried in a tight loop.
+	if failedAt, failed := failures.Load(job.ID); failed && time.Since(failedAt.(time.Time)) < 30*time.Minute {
+		return
+	}
+	leaf, err := scheduler.songLeaf(ctx, job)
+	if err != nil {
+		failures.Store(job.ID, time.Now())
+		return
+	}
+	failures.Delete(job.ID)
+	reason, duplicate := scheduler.sweepDuplicate(ctx, *leaf)
+	if !duplicate {
+		return
+	}
+	skipped, err := scheduler.store.SkipIfQueued(job.ID, reason)
+	if err != nil || !skipped {
+		return
+	}
+	scheduler.publishJob(job.ID)
 }
 
 // songLeaf fetches track metadata straight from the catalogue for a job whose
