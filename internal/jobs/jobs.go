@@ -386,8 +386,9 @@ func (store *Store) CreateSkippedBatch(parentURL, parentType string, leaves []Le
 			return ids, err
 		}
 		inserted, err := store.db.Exec(
-			"INSERT INTO job (url, url_type, adam_id, title, codec, language, duration_ms, force, status, skip_reason, created_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'skipped', ?, ?, ?)",
+			"INSERT INTO job (url, url_type, adam_id, title, codec, language, duration_ms, force, status, skip_reason, created_at, finished_at, album_name, artist_name, leaf_url, storefront) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'skipped', ?, ?, ?, ?, ?, ?, ?)",
 			parentURL, parentType, leaf.AdamID, leaf.Title, leaf.Codec, leaf.Language, nullableInt64(leaf.DurationMS), reasonFor(leaf), stamp, stamp,
+			leaf.AlbumName, leaf.ArtistName, leaf.URL, leaf.Storefront,
 		)
 		if err != nil {
 			return ids, err
