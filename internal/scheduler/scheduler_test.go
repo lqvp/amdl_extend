@@ -270,17 +270,23 @@ func TestArtistFallbackFetchesSongWhenExpansionDropsTrack(t *testing.T) {
 	}}
 	scheduler, store, jobID := legacyFixture(t, wrappers.Readiness{Kind: "serving"}, ripper, "artist")
 	songLeaf := jobs.Leaf{AdamID: "a1", Title: "title", AlbumName: "album", ArtistName: "artist", Codec: "alac", Language: "ja", URL: "https://music.apple.com/jp/song/a1", Storefront: "jp"}
+	artistExpanded := false
 	scheduler.expand = func(_ context.Context, parentURL, codec, language string) ([]jobs.Leaf, error) {
 		if strings.Contains(parentURL, "/song/") {
 			songLeaf.Codec = codec
 			songLeaf.Language = language
 			return []jobs.Leaf{songLeaf}, nil
 		}
-		// The artist expansion legitimately no longer lists the track.
+		// Artist rows must never pay for a parent re-expansion: the walk is
+		// lossy at catalogue scale and the song lookup answers everything.
+		artistExpanded = true
 		return []jobs.Leaf{}, nil
 	}
 	if _, err := scheduler.RunOnce(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	if artistExpanded {
+		t.Fatal("a legacy artist row still paid for a parent expansion")
 	}
 	job, _ := store.Get(jobID)
 	if job.Status != "done" {

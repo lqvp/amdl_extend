@@ -639,6 +639,14 @@ func (scheduler *Scheduler) leafFor(ctx context.Context, job jobs.Job) (*jobs.Le
 		scheduler.rememberLeaf(job.ID, *leaf)
 		return leaf, nil
 	}
+	// Artist rows never re-expand: the expansion is only a metadata source
+	// for them (the stale-row protection exists for user-edited playlists),
+	// Apple's artist-albums pagination is lossy at catalogue scale, and a
+	// large artist costs tens of minutes per walk while a song lookup is one
+	// request. Rows that predate leaf persistence go straight to the song.
+	if job.ParentType == "artist" {
+		return scheduler.songLeaf(ctx, job)
+	}
 	if scheduler.expand == nil {
 		return nil, fmt.Errorf("no parent expansion function is configured")
 	}
@@ -649,14 +657,6 @@ func (scheduler *Scheduler) leafFor(ctx context.Context, job jobs.Job) (*jobs.Le
 		var baselineJobID int64
 		leaves, baselineJobID, err = scheduler.resolveExpansion(ctx, key)
 		if err != nil {
-			// One bad album cancels a whole artist expansion, and a large one
-			// can cost tens of minutes before it fails. The expansion is only
-			// a metadata source for artist rows, so fall back to the song.
-			if job.ParentType == "artist" {
-				if leaf, songErr := scheduler.songLeaf(ctx, job); songErr == nil {
-					return leaf, nil
-				}
-			}
 			return nil, err
 		}
 		// A row created after the cached walk began may belong to a newly edited
@@ -683,16 +683,6 @@ func (scheduler *Scheduler) leafFor(ctx context.Context, job jobs.Job) (*jobs.Le
 		if leaf.AdamID == adamID(&job) && leaf.Codec == job.Codec {
 			scheduler.rememberLeaf(job.ID, leaf)
 			return &leaf, nil
-		}
-	}
-	// Artist expansions are lossy at catalogue scale: Apple's artist-albums
-	// pagination drops albums non-deterministically for artists with very
-	// large catalogues, so absence here is not evidence the track was delisted.
-	// Playlists keep the strict stale-row protection because their track list
-	// is user-edited, but for artists the song is looked up directly instead.
-	if job.ParentType == "artist" {
-		if leaf, songErr := scheduler.songLeaf(ctx, job); songErr == nil {
-			return leaf, nil
 		}
 	}
 	return nil, fmt.Errorf("the parent expansion no longer lists this track in codec %s", job.Codec)
