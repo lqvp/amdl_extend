@@ -21,7 +21,7 @@ func TestLoadDefaults(t *testing.T) {
 	if settings.Bind != DefaultBind || settings.Port != DefaultPort || settings.WrapperPort != DefaultWrapperPort {
 		t.Fatalf("network defaults mismatch: %#v", settings)
 	}
-	if settings.WrapperLanes != 1 || settings.RipConcurrency != 4 || settings.DBPath != DefaultDBPath {
+	if settings.WrapperLanes != 1 || settings.RipConcurrency != 8 || settings.DBPath != DefaultDBPath {
 		t.Fatalf("runtime defaults mismatch: %#v", settings)
 	}
 	if got := len(settings.LibraryRoots); got != 2 || settings.LibraryRoots[0] != "/music" || settings.LibraryRoots[1] != "/archive" {
