@@ -23,20 +23,25 @@ import (
 type Dependencies struct {
 	Catalog         resolver.Catalog
 	DefaultLanguage func() string
-	RememberLeaves  func(leaves []jobs.Leaf, createdIDs []int64) error
-	PublishBatch    func(url string, created, deduplicated []int64)
-	SetPaused       func(paused bool)
-	PublishJob      func(jobID int64)
-	Events          *events.Broker
-	RecentLog       *events.RecentLog
-	LibraryCurrent  func(ctx context.Context) (*library.LibraryScan, error)
-	LibraryRefresh  func(ctx context.Context) (*library.LibraryScan, error)
-	LibrarySnapshot func() *library.LibraryScan
-	PoolStatus      func() (running, limit int)
-	LaneStatus      func() (running, total int)
-	WrapperPool     *wrappers.Pool
-	WrapperState    *WrapperRuntimeState
-	ResumeWaiting   func() int
+	// PrescanDuplicate answers whether a freshly expanded leaf already exists
+	// in the library, using the scan snapshot without blocking on a walk. A
+	// false answer only means "not known to be a duplicate" -- the scheduler's
+	// execution-time check stays the authority.
+	PrescanDuplicate func(ctx context.Context, leaf jobs.Leaf) (skipReason string, duplicate bool)
+	RememberLeaves   func(leaves []jobs.Leaf, createdIDs []int64) error
+	PublishBatch     func(url string, created, deduplicated []int64)
+	SetPaused        func(paused bool)
+	PublishJob       func(jobID int64)
+	Events           *events.Broker
+	RecentLog        *events.RecentLog
+	LibraryCurrent   func(ctx context.Context) (*library.LibraryScan, error)
+	LibraryRefresh   func(ctx context.Context) (*library.LibraryScan, error)
+	LibrarySnapshot  func() *library.LibraryScan
+	PoolStatus       func() (running, limit int)
+	LaneStatus       func() (running, total int)
+	WrapperPool      *wrappers.Pool
+	WrapperState     *WrapperRuntimeState
+	ResumeWaiting    func() int
 }
 
 type Server struct {

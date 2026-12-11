@@ -365,6 +365,42 @@ func (store *Store) CreateBatch(parentURL, parentType string, leaves []Leaf, for
 	return result, nil
 }
 
+// CreateSkippedBatch inserts leaves already known to duplicate library
+// content straight into the terminal skipped state. The check that produced
+// reasonFor ran at enqueue time against a library scan snapshot; because a
+// library only grows, a positive duplicate decision there cannot go stale,
+// so these rows never need a worker. Rows the snapshot could not know about
+// are simply created queued instead and the execution-time check stays the
+// authority for them.
+func (store *Store) CreateSkippedBatch(parentURL, parentType string, leaves []Leaf, reasonFor func(Leaf) string) ([]int64, error) {
+	ids := []int64{}
+	if len(leaves) == 0 {
+		return ids, nil
+	}
+	if !contains(ParentTypes, parentType) {
+		return ids, fmt.Errorf("parent_type must be one of %v, got %q", ParentTypes, parentType)
+	}
+	stamp := now()
+	for _, leaf := range leaves {
+		if err := checkKey(leaf); err != nil {
+			return ids, err
+		}
+		inserted, err := store.db.Exec(
+			"INSERT INTO job (url, url_type, adam_id, title, codec, language, duration_ms, force, status, skip_reason, created_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'skipped', ?, ?, ?)",
+			parentURL, parentType, leaf.AdamID, leaf.Title, leaf.Codec, leaf.Language, nullableInt64(leaf.DurationMS), reasonFor(leaf), stamp, stamp,
+		)
+		if err != nil {
+			return ids, err
+		}
+		id, err := inserted.LastInsertId()
+		if err != nil {
+			return ids, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
 func nullableInt64(value *int64) any {
 	if value == nil {
 		return nil
