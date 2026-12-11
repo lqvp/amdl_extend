@@ -18,7 +18,7 @@ const (
 	DefaultWrapperBaseDir    = "/data/wrapper"
 	DefaultWrapperLanes      = 1
 	DefaultDBPath            = "/data/hub.db"
-	DefaultRipConcurrency    = 4
+	DefaultRipConcurrency    = 8
 	DefaultAdapterSocket     = "/data/adapter.sock"
 	DefaultAdapterNode       = "/usr/local/bin/node"
 	DefaultAdapterTSEntry    = "/app/adapter-ts/dist/server.js"
